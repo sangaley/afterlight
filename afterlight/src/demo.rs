@@ -1452,6 +1452,8 @@ fn parse_key(name: &str) -> Option<KeyCode> {
         "Space" => KeyCode::Space,
         "Period" => KeyCode::Period,
         "Semicolon" => KeyCode::Semicolon,
+        "Comma" => KeyCode::Comma,
+        "Slash" => KeyCode::Slash,
         "BracketLeft" => KeyCode::BracketLeft,
         "BracketRight" => KeyCode::BracketRight,
         "ShiftLeft" => KeyCode::ShiftLeft,

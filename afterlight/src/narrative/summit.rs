@@ -245,7 +245,7 @@ fn short(name: &str) -> &str {
 }
 
 /// What a job has you look for in its system.
-fn aim_of(job: &Job) -> Aim {
+pub fn aim_of(job: &Job) -> Aim {
     match job.kind {
         JobKind::Bounty { fleet, .. } | JobKind::Raid { fleet, .. } | JobKind::Escort { fleet, .. } => Aim::Fleet(fleet),
         JobKind::Delivery { .. } | JobKind::Theft { taken: true, .. } => Aim::Port,
@@ -320,7 +320,7 @@ pub fn objective(contacts: &Contacts, work: &Jobs, galaxy: &GalaxyMap, standing:
     at(Some(system), see, Aim::Port, short(&who.name))
 }
 
-fn update_objective(
+pub(crate) fn update_objective(
     contacts: Res<Contacts>,
     work: Res<Jobs>,
     galaxy: Res<GalaxyMap>,
@@ -377,15 +377,18 @@ pub struct StoryBeacon(pub String);
 
 /// Keep the story's target where the goal is: the system's starport for
 /// someone to see or cargo to hand over, the middle of a fleet to be found.
-fn place_story_target(
+pub(crate) fn place_story_target(
     mut commands: Commands,
-    objective: Res<SummitObjective>,
+    // The lead being followed (narrative::direction): the story's, or work,
+    // or somewhere to explore.
+    goal: Res<super::direction::Goal>,
     streaming: Res<crate::celestial::resources::SystemStreamingManager>,
     stations: Res<crate::diplomacy::stations::FactionStations>,
     sim: Res<WorldSimulation>,
     mut target: Query<(Entity, &mut Transform, &mut StoryTarget)>,
 ) {
     let here = streaming.loaded_system;
+    let objective = &goal.0;
     let at = objective.system.filter(|s| Some(*s) == here).and_then(|system| match objective.aim {
         Aim::Port => stations.post.filter(|p| p.0 == system).map(|p| p.1),
         Aim::Fleet(fleet) => {

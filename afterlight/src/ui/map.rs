@@ -45,6 +45,17 @@ pub(super) const HOSTILE_TEXT: Color = Color::srgb(1.0, 0.38, 0.35);
 const MAP_TRADER: Color = Color::srgb(0.35, 0.85, 0.75);
 const MAP_YOU: Color = Color::srgb(0.3, 0.9, 1.0);
 const MAP_TARGET: Color = Color::srgb(1.0, 0.85, 0.4);
+/// What the map's orange mark says: which lead it is (narrative::direction).
+fn goal_words(tag: &str) -> String {
+    match tag {
+        "work" => "WORK".to_string(),
+        "record" => "EXPLORE: A RECORD".to_string(),
+        "log" | "explore" => "EXPLORE".to_string(),
+        "" => "SUMMIT RECORD".to_string(),
+        t => format!("SUMMIT RECORD: {}", t.to_uppercase()),
+    }
+}
+
 /// Where the story wants you: the Summit Record's orange.
 const STORY_MARK: Color = Color::srgb(0.95, 0.55, 0.20);
 const MAP_BOUNTY: Color = Color::srgb(1.0, 0.2, 0.85);
@@ -547,8 +558,9 @@ pub struct MapWorld<'w, 's> {
     stats: Res<'w, crate::resources::Statistics>,
     /// How far the Summit Record has come (the scar).
     contacts: Res<'w, crate::diplomacy::contacts::Contacts>,
-    /// Where the story wants you next (the mark on its system).
-    objective: Res<'w, crate::narrative::summit::SummitObjective>,
+    /// Where the lead being followed wants you (narrative::direction): the
+    /// mark on its system.
+    objective: Res<'w, crate::narrative::direction::Goal>,
     /// The galaxy clock, for how long ago you heard (narrative::news).
     clock: Res<'w, crate::celestial::resources::GalaxyState>,
 }
@@ -729,11 +741,12 @@ fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTar
             .map(|r| (world.contacts.story.site.unwrap_or_else(|| crate::narrative::summit::summit_site(&world.galaxy_map)), r)),
         story: world
             .objective
+            .0
             .system
             .and_then(|id| world.galaxy_map.systems.iter().find(|s| s.id == id))
             .map(|s| s.galaxy_pos)
-            .or(world.objective.place)
-            .map(|at| (at, world.objective.tag.clone())),
+            .or(world.objective.0.place)
+            .map(|at| (at, world.objective.0.tag.clone())),
     }
 }
 
@@ -1288,7 +1301,7 @@ fn paint(p: &mut ChildSpawnerCommands, scene: &Scene, cam: MapCam, stage: Vec2, 
             let fade = 1.0 - open;
             paint.diamond(at, 13.0, 2.0, faded(STORY_MARK, 0.95 * fade));
             paint.diamond(at, 18.0, 1.0, faded(STORY_MARK, 0.5 * fade));
-            let words = if tag.is_empty() { "SUMMIT RECORD".to_string() } else { format!("SUMMIT RECORD: {}", tag.to_uppercase()) };
+            let words = goal_words(tag);
             paint.label(&words, at + Vec2::new(-Painter::label_width(&words, F::TINY) / 2.0, 22.0), F::TINY, faded(STORY_MARK, fade), &mut placed);
         }
     }

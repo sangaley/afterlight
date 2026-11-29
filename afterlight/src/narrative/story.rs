@@ -54,6 +54,8 @@ pub struct StoryState {
     pub ship_kills: u32,
     /// Times the dark reached you and threw you home.
     pub reached: u32,
+    /// Which lead you are following (narrative::direction).
+    pub lead: super::direction::LeadKind,
 }
 
 impl StoryState {

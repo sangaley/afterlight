@@ -53,7 +53,9 @@ pub struct ContractHudText;
 pub struct ContractHudVisible(pub bool);
 
 impl Default for ContractHudVisible {
-    fn default() -> Self { Self(true) }
+    // Hidden at first: the leads box (narrative::direction) heads the column
+    // now, with the work in hand. Shift+J still brings this back.
+    fn default() -> Self { Self(false) }
 }
 
 // ============================================================================

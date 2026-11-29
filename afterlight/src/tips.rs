@@ -227,7 +227,7 @@ fn used_key(flag: &str) -> String {
 }
 
 /// The things the timed tips watch you do (`unless` in the data).
-pub const WATCHED: [&str; 12] = ["map", "ping", "inside", "air", "build", "power", "diplomacy", "log", "crew", "save", "salvage", "faction_dock"];
+pub const WATCHED: [&str; 13] = ["map", "ping", "inside", "air", "build", "power", "diplomacy", "log", "crew", "save", "salvage", "faction_dock", "lead"];
 
 /// Something happened that a tip might answer.
 #[derive(Clone, Debug, PartialEq)]
@@ -344,6 +344,7 @@ fn watch_what_you_do(
         (KeyCode::KeyL, "log"),
         (KeyCode::KeyC, "crew"),
         (KeyCode::F1, "save"),
+        (KeyCode::Comma, "lead"),
     ];
     let mut done: Vec<&str> = keys.iter().filter(|(k, _)| keyboard.just_pressed(*k)).map(|(_, f)| *f).collect();
     // U is the power panel only in flight; at a berth it opens the services.

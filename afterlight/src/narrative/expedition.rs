@@ -115,9 +115,12 @@ fn update_expedition_hud(
     streaming: Res<crate::celestial::resources::SystemStreamingManager>,
     ship: Query<&Transform, With<crate::components::Ship>>,
     carriers: Query<(&Transform, &crate::components::LogEntry)>,
-    summit: Res<super::summit::SummitObjective>,
+    // The lead being followed (narrative::direction): the story's line, or
+    // work, or somewhere to explore.
+    goal: Res<super::direction::Goal>,
 ) {
     let Ok((mut text, mut colour, mut vis)) = hud.single_mut() else { return };
+    let summit = &goal.0;
 
     // Only while actually out there. It has no business over the menu or the
     // ending -- nor over the shipyard, where it sat on top of the cargo panel

@@ -1,5 +1,5 @@
 {
- "_note": "Tips (src/tips.rs): short toasts labelled TIP that teach a key at the moment it is needed. Each shows once per player, ever (meta/tips.json); Settings > Controls turns them off or resets them. 'events' fire when something happens; 'on' is one of: death:air, death:decompression, death:fire, death:blast, death:other (a crew member died; {name} is who), new_system (the first jump into a system you had never visited), or toast:<words> (a game message containing those words was just shown). 'timed' come one every 'every_seconds' of flight (never over a card, in training or in a fight), the first one not yet seen whose 'unless' you have not already done; 'unless' is a thing the game watches you do: map, ping, inside, air, build, power, diplomacy, log, crew, save, salvage, faction_dock. Keys go in [BRACKETS]. Keep each under thirty words. Plain ASCII only.",
+ "_note": "Tips (src/tips.rs): short toasts labelled TIP that teach a key at the moment it is needed. Each shows once per player, ever (meta/tips.json); Settings > Controls turns them off or resets them. 'events' fire when something happens; 'on' is one of: death:air, death:decompression, death:fire, death:blast, death:other (a crew member died; {name} is who), new_system (the first jump into a system you had never visited), or toast:<words> (a game message containing those words was just shown). 'timed' come one every 'every_seconds' of flight (never over a card, in training or in a fight), the first one not yet seen whose 'unless' you have not already done; 'unless' is a thing the game watches you do: map, ping, inside, air, build, power, diplomacy, log, crew, save, salvage, faction_dock, lead. Keys go in [BRACKETS]. Keep each under thirty words. Plain ASCII only.",
  "every_seconds": 480,
  "between_event_tips": 20,
  "events": [
@@ -94,6 +94,11 @@
    "id": "map",
    "unless": "map",
    "text": "[M] opens the map. Click a system, close the map, and [G] jumps there."
+  },
+  {
+   "id": "lead",
+   "unless": "lead",
+   "text": "[,] picks what to follow: the story, work, or somewhere new. The HUD line and the map point at the one you pick."
   },
   {
    "id": "faction_dock",

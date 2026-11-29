@@ -973,6 +973,7 @@ fn controls_tab(content: &mut ChildSpawnerCommands) {
                 ("WASD", "Move"),
                 ("Q", "Show the air"),
                 ("G", "Warp jump"),
+                (",", "Next lead"),
                 ("Shift", "Brake"),
                 ("Space", "Fire"),
                 ("Z", "Radar ping"),
