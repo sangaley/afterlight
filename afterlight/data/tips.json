@@ -1,0 +1,154 @@
+{
+ "_note": "Tips (src/tips.rs): short toasts labelled TIP that teach a key at the moment it is needed. Each shows once per player, ever (meta/tips.json); Settings > Controls turns them off or resets them. 'events' fire when something happens; 'on' is one of: death:air, death:decompression, death:fire, death:blast, death:other (a crew member died; {name} is who), new_system (the first jump into a system you had never visited), or toast:<words> (a game message containing those words was just shown). 'timed' come one every 'every_seconds' of flight (never over a card, in training or in a fight), the first one not yet seen whose 'unless' you have not already done; 'unless' is a thing the game watches you do: map, ping, inside, air, build, power, diplomacy, log, crew, save, salvage, faction_dock. Keys go in [BRACKETS]. Keep each under thirty words. Plain ASCII only.",
+ "every_seconds": 480,
+ "between_event_tips": 20,
+ "events": [
+  {
+   "id": "death_air",
+   "on": "death:air",
+   "text": "{name} ran out of air. [Q] shows where it is going: seal breaches, and keep doors shut between the hole and the crew."
+  },
+  {
+   "id": "death_decompression",
+   "on": "death:decompression",
+   "text": "{name} was pulled out through a breach. [Q] shows the air; keep crew out of rooms that are open to space."
+  },
+  {
+   "id": "death_fire",
+   "on": "death:fire",
+   "text": "Fire killed {name}. Fire spreads room to room where there is air. [.] shows inside the hull and where it is burning."
+  },
+  {
+   "id": "death_blast",
+   "on": "death:blast",
+   "text": "{name} died in a blast. Hits tear through the rooms behind them: armour the sides that face the enemy. [O] shows the damage."
+  },
+  {
+   "id": "death_other",
+   "on": "death:other",
+   "text": "{name} is dead. The dead are buried at space when the shooting stops. Hire more at a station berth with [H]."
+  },
+  {
+   "id": "new_system",
+   "on": "new_system",
+   "text": "A new system. [Z] pings for ships here, and [M] shows its stations and planets."
+  },
+  {
+   "id": "fuel_low",
+   "on": "toast:Fuel at 25%",
+   "text": "Refuel at any station: dock with [F], open the services with [U], then Refuel. Run dry and the engines stop."
+  },
+  {
+   "id": "cargo_full",
+   "on": "toast:Cargo hold full",
+   "text": "The hold is full. Sell at a station: dock with [F], open the services with [U], then Sell Cargo."
+  },
+  {
+   "id": "credits_short",
+   "on": "toast:Not enough credits",
+   "text": "Short of credits? Wrecks pay: [F] near one strips it, and stations buy the scrap. Jobs in a Comm directory pay more."
+  },
+  {
+   "id": "credits_short_2",
+   "on": "toast:credits. You have",
+   "text": "Short of credits? Wrecks pay: [F] near one strips it, and stations buy the scrap. Jobs in a Comm directory pay more."
+  },
+  {
+   "id": "jump_too_far",
+   "on": "toast:Beyond the jump drive's reach",
+   "text": "Too far for one jump. Open the map [M] and jump to a system on the way first, or refit the drive at a station."
+  },
+  {
+   "id": "jump_dark",
+   "on": "toast:won't jump into the dark",
+   "text": "Dark systems need a Dark Ward aboard. The Abbess gives its pattern after the second piece; build it with [B] at a station."
+  },
+  {
+   "id": "jump_fuel",
+   "on": "toast:Not enough fuel for the jump",
+   "text": "Long jumps cost far more fuel than short ones. Refuel at a station with [U], or go by way of nearer systems."
+  },
+  {
+   "id": "dock_refused",
+   "on": "toast:refuses you",
+   "text": "They count you hostile, so they won't let you dock. [X] shows where you stand with everyone, and why."
+  },
+  {
+   "id": "hunted",
+   "on": "toast:hunter wing",
+   "text": "A faction you angered has sent hunters. Leave the system, or fight near friendly guns. [X] shows who wants you dead."
+  },
+  {
+   "id": "wreck",
+   "on": "toast:(F: salvage detail)",
+   "text": "Wrecks are money. Fly close to it and press [F]: crew off shift suit up and strip it."
+  },
+  {
+   "id": "heat",
+   "on": "toast:Reactor heat at 70%",
+   "text": "The reactor is running hot. Draw less power, or it shuts itself down at 100%. [U] shows where the power goes."
+  }
+ ],
+ "timed": [
+  {
+   "id": "map",
+   "unless": "map",
+   "text": "[M] opens the map. Click a system, close the map, and [G] jumps there."
+  },
+  {
+   "id": "faction_dock",
+   "unless": "faction_dock",
+   "text": "Every faction starport has people with work. Dock with [F], open the services with [U], and turn to the Comm directory with [E]."
+  },
+  {
+   "id": "salvage",
+   "unless": "salvage",
+   "text": "Wrecks are money. Fly close to one and press [F]: crew off shift suit up and strip it."
+  },
+  {
+   "id": "ping",
+   "unless": "ping",
+   "text": "[Z] pings the radar: every ship in range shows up, friend and foe."
+  },
+  {
+   "id": "diplomacy",
+   "unless": "diplomacy",
+   "text": "[X] shows who likes you. Work for a faction and its ships hold fire; rob it and they hunt you."
+  },
+  {
+   "id": "air",
+   "unless": "air",
+   "text": "[Q] shows the air aboard. Rooms losing it go red: keep the doors shut and the crew out of them."
+  },
+  {
+   "id": "power",
+   "unless": "power",
+   "text": "[U] in flight shows where the power goes. The ATK, DEF and RUN presets shift it to guns, shields or engines."
+  },
+  {
+   "id": "build",
+   "unless": "build",
+   "text": "At a station berth, [B] opens the shipyard: more reactors, more guns, better plating."
+  },
+  {
+   "id": "crew",
+   "unless": "crew",
+   "text": "[C] is the crew roster. Unmanned stations work slowly: hire more at a station berth with [H]."
+  },
+  {
+   "id": "inside",
+   "unless": "inside",
+   "text": "[.] shows inside the hull: the crew at their posts, the rooms, and anything burning."
+  },
+  {
+   "id": "log",
+   "unless": "log",
+   "text": "[L] keeps everything said to you, and the Summit Record board."
+  },
+  {
+   "id": "save",
+   "unless": "save",
+   "text": "[F1] saves the game. It also saves itself every two minutes."
+  }
+ ]
+}

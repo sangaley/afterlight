@@ -103,6 +103,11 @@ pub struct GameSettings {
     pub callout_max: u8,
     /// How docking is shown (world::docking): 0 Full, 1 Short, 2 Instant.
     pub docking: u8,
+
+    // --- Tips (crate::tips) ---
+    /// TIPs and first-time cards. On by default, and for a settings file
+    /// from before they existed.
+    pub tips: bool,
 }
 
 impl Default for GameSettings {
@@ -127,6 +132,7 @@ impl Default for GameSettings {
             callout_heading: true,
             callout_max: 4,
             docking: 0,
+            tips: true,
         }
     }
 }
@@ -191,6 +197,7 @@ pub enum SettingsValue {
     CalloutHeading,
     CalloutMax,
     Docking,
+    Tips,
 }
 
 // ============================================================================
@@ -242,6 +249,11 @@ pub enum MenuAction {
     ToggleCalloutHeading,
     AdjustCalloutMax { up: bool },
     CycleDocking { up: bool },
+
+    // --- Tips ---
+    ToggleTips,
+    /// Every tip comes again, from the start.
+    ResetTips,
 
     /// Restore every setting to its default.
     ResetSettings,
@@ -493,7 +505,9 @@ pub fn menu_button_dispatch(
     mut exit_ev: MessageWriter<AppExit>,
     mut new_expedition: MessageWriter<crate::events::NewExpeditionRequest>,
     mut tutorial: ResMut<crate::tutorial::Tutorial>,
+    tips_seen: Option<ResMut<crate::tips::TipsSeen>>,
 ) {
+    let mut tips_seen = tips_seen;
     for (interaction, btn) in interactions.iter() {
         if *interaction != Interaction::Pressed {
             continue;
@@ -590,6 +604,15 @@ pub fn menu_button_dispatch(
             }
             MenuAction::CycleDocking { up } => {
                 game_settings.docking = (game_settings.docking + if up { 1 } else { 2 }) % 3;
+            }
+
+            MenuAction::ToggleTips => {
+                game_settings.tips = !game_settings.tips;
+            }
+            MenuAction::ResetTips => {
+                if let Some(seen) = tips_seen.as_deref_mut() {
+                    seen.reset();
+                }
             }
 
             MenuAction::ResetSettings => {
@@ -731,6 +754,7 @@ pub fn update_settings_values(
             SettingsValue::Vsync => set_toggle(&mut text, &mut color, game_settings.vsync, ThemeColors::ACCENT_GREEN),
             SettingsValue::InvertAimY => set_toggle(&mut text, &mut color, game_settings.invert_aim_y, ThemeColors::ACCENT_GREEN),
             SettingsValue::CalloutWords => set_toggle(&mut text, &mut color, game_settings.callout_words, ThemeColors::ACCENT_GREEN),
+            SettingsValue::Tips => set_toggle(&mut text, &mut color, game_settings.tips, ThemeColors::ACCENT_GREEN),
             SettingsValue::CalloutHeading => set_toggle(&mut text, &mut color, game_settings.callout_heading, ThemeColors::ACCENT_GREEN),
             SettingsValue::CalloutStyle => {
                 text.0 = ["FULL", "SMALL", "OFF"][(game_settings.callout_style % 3) as usize].to_string();
@@ -947,7 +971,8 @@ fn controls_tab(content: &mut ChildSpawnerCommands) {
         .with_children(|cols| {
             reference_column(cols, "KEYBOARD", &[
                 ("WASD", "Move"),
-                ("Q / E", "Thrusters"),
+                ("Q", "Show the air"),
+                ("G", "Warp jump"),
                 ("Shift", "Brake"),
                 ("Space", "Fire"),
                 ("Z", "Radar ping"),
@@ -970,6 +995,12 @@ fn controls_tab(content: &mut ChildSpawnerCommands) {
         });
 
     divider_thin(content);
+
+    // Tips: short messages that name a key when it's needed (crate::tips).
+    toggle_row(content, "TIPS", SettingsValue::Tips, MenuAction::ToggleTips);
+    settings_row(content, "SHOW ALL TIPS AGAIN", |controls| {
+        spawn_chip_button(controls, "RESET", ThemeColors::TEXT_PRIMARY, MenuAction::ResetTips);
+    });
 
     // Tunable gamepad options.
     toggle_row(content, "INVERT AIM Y (PAD)", SettingsValue::InvertAimY, MenuAction::ToggleInvertAimY);

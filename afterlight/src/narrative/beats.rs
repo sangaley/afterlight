@@ -141,7 +141,7 @@ pub fn due<'a>(beats: &'a [BeatDef], max_gap: f32, progress: &SummitProgress, st
 /// Whether this is a fit moment for a beat: nothing up to read, training
 /// over, and nobody in range with their guns on you. `guns` is each armed
 /// ship's position and what it is aiming at.
-fn fit_moment(cards: &LogQueue, training: bool, you: Entity, here: Vec2, mut guns: impl Iterator<Item = (Vec2, Option<Entity>)>) -> bool {
+pub fn fit_moment(cards: &LogQueue, training: bool, you: Entity, here: Vec2, mut guns: impl Iterator<Item = (Vec2, Option<Entity>)>) -> bool {
     cards.pending.is_empty()
         && !training
         && !guns.any(|(at, target)| target == Some(you) && at.distance(here) < crate::crew::walking::COMBAT_RANGE)
