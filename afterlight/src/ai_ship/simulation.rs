@@ -1130,6 +1130,7 @@ pub fn tick_world_simulation(
     if !sim.tick_timer.just_finished() {
         return;
     }
+    let _cost = super::orders::Timer::start();
 
     let dt = sim.tick_timer.duration().as_secs_f32();
     let mut rng = rand::thread_rng();
@@ -1200,7 +1201,11 @@ pub fn tick_world_simulation(
         let leaving: std::collections::HashSet<u32> = sim
             .fleets
             .iter()
-            .filter(|f| f.depart.is_some() || f.trade.as_ref().is_some_and(|t| t.leaving.is_some()))
+            .filter(|f| {
+                f.depart.is_some()
+                    || f.trade.as_ref().is_some_and(|t| t.leaving.is_some())
+                    || matches!(f.order, Some(super::orders::Order::Cross { .. }))
+            })
             .map(|f| f.id)
             .collect();
         sim.out_of_sight.retain(|id| leaving.contains(id));
@@ -1244,6 +1249,9 @@ pub fn tick_world_simulation(
             ship.velocity *= 0.5;
         }
     }
+
+    // Where every fleet afloat is, for the orders that chase one.
+    let whereabouts = super::orders::whereabouts(sim);
 
     // Phase 1b: Move fleets, as one point; the members ride their slots.
     // The loaded system's station rides a planet, so its guard and its
@@ -1292,6 +1300,24 @@ pub fn tick_world_simulation(
 
         let bodies = bodies_of(fleet.system_id);
         let pad = fleet_reach.get(&fleet.id).copied().unwrap_or(0.0) + FLEET_PAD;
+        // Sent on other business since (a hunt, leaving): that comes first.
+        if fleet.order.is_some() && !super::orders::takes_orders(fleet) {
+            fleet.order = None;
+        }
+        // Out on an order (ai_ship::orders): it goes where that says, and
+        // no leash pulls it back to its holding.
+        if fleet.order.is_some() {
+            if let Some(dest) = super::orders::advance(fleet, dt, &mut rng, &whereabouts) {
+                fleet.destination = super::nav::push_clear(dest, pad, bodies);
+            }
+            let was = fleet.position;
+            super::nav::sim_step(&mut fleet.position, &mut fleet.velocity, fleet.destination, fleet.cruise, pad, bodies, dt);
+            fleet.flown += was.distance(fleet.position);
+            if fleet.velocity.length() > 1.0 {
+                fleet.heading = fleet.velocity.to_angle();
+            }
+            continue;
+        }
         let remaining = fleet.destination.distance(fleet.position);
         let trading = fleet.trade.is_some();
         if trading && remaining <= ARRIVE_RADIUS {
@@ -1309,7 +1335,9 @@ pub fn tick_world_simulation(
                 let next = next_fleet_waypoint(&mut rng, fleet, &anchors, harbour);
                 fleet.destination = super::nav::push_clear(next, pad, bodies);
             }
+            let was = fleet.position;
             super::nav::sim_step(&mut fleet.position, &mut fleet.velocity, fleet.destination, fleet.cruise, pad, bodies, dt);
+            fleet.flown += was.distance(fleet.position);
         }
         if fleet.velocity.length() > 1.0 {
             fleet.heading = fleet.velocity.to_angle();
@@ -1337,11 +1365,46 @@ pub fn tick_world_simulation(
         }
     }
 
+    // Over the border, those that have got to their jump.
+    if let Some(galaxy) = galaxy.as_deref() {
+        super::orders::cross_jumps(sim, galaxy, &live_fleets, streaming.loaded_system, player_pos, &mut rng);
+    }
+    // Orders for the fleets with nothing to do (ai_ship::orders).
+    sim.order_clock -= dt;
+    if sim.order_clock <= 0.0 {
+        sim.order_clock = super::orders::ORDERS_EVERY;
+        if let Some(galaxy) = galaxy.as_deref() {
+            super::orders::assign_orders(sim, galaxy, |id| is_active_system(id), &mut rng);
+        }
+    }
+    if super::orders::trace() {
+        sim.order_census -= dt;
+        if sim.order_census <= 0.0 {
+            sim.order_census = super::orders::CENSUS_S;
+            super::orders::census(sim, |id| is_active_system(id));
+        }
+    }
+
     // Phase 2: Off-screen fights, weighed by each side's strength. Not in a
     // harbour: the two trading houses are at war, both call at Haven, and
     // in five minutes there they had sunk 23 of each other's 38 hulls.
     let harbour = |id: u32| galaxy.as_deref().and_then(|g| g.systems.iter().find(|s| s.id == id)).is_some_and(safe_harbour);
-    super::fleet::resolve_battles(&mut sim.ships, |id| is_active_system(id) && !harbour(id), dt);
+    let losses = super::fleet::resolve_battles(&mut sim.ships, |id| is_active_system(id) && !harbour(id), dt);
+    if !losses.is_empty() {
+        if super::orders::trace() {
+            for l in &losses {
+                info!("ORDER lost sys={} {:?} {} to {:?}", l.system, l.faction, l.class.unwrap_or("?"), l.by);
+            }
+        }
+        // Kept a while for whoever reads them; never without bound.
+        const KEPT: usize = 400;
+        sim.clashes.extend(losses.iter().copied());
+        sim.fallen.extend(losses.iter().copied().filter(|l| streaming.loaded_system == Some(l.system)));
+        let over = sim.clashes.len().saturating_sub(KEPT);
+        sim.clashes.drain(..over);
+        let over = sim.fallen.len().saturating_sub(KEPT);
+        sim.fallen.drain(..over);
+    }
 
     // A harbour is kept clear of everyone but traders: the patrols and
     // raiders that wandered in before it was one, the strays filed under it.
@@ -2059,6 +2122,8 @@ pub fn fleets_change_hands(
                     fleet.home_zone = home;
                     fleet.destination = at;
                     fleet.route.clear();
+                    // Its orders were for the system it has lost.
+                    fleet.order = None;
                     if fleet.kind == FleetKind::Convoy {
                         fleet.kind = FleetKind::Patrol;
                     }

@@ -535,7 +535,11 @@ fn fleet_words(fleet: &SimFleet) -> (String, String) {
         FleetKind::StationGuard => "station guard",
         FleetKind::Raiders => "raiders",
     };
-    (format!("{} {kind}", faction_display_name(fleet.faction)), "On station".to_string())
+    let doing = match fleet.order.as_ref() {
+        Some(order) => crate::ai_ship::orders::order_words(order, fleet.position, fleet.home_zone),
+        None => "On station".to_string(),
+    };
+    (format!("{} {kind}", faction_display_name(fleet.faction)), doing)
 }
 
 /// Everything the map reads from the world, in one place: Bevy caps how many

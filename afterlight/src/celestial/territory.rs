@@ -482,7 +482,7 @@ impl Plugin for TerritoryPlugin {
             .add_message::<SystemChangedHands>()
             .add_systems(
                 Update,
-                (border_war_system, player_pushes_borders)
+                (border_war_system, player_pushes_borders, clashes_move_borders)
                     .run_if(in_state(crate::states::GameState::Exploring)),
             );
     }
@@ -540,6 +540,43 @@ fn border_war_system(
 const KILL_PUSH: f32 = 0.2;
 /// Control a destroyed station moves.
 const STATION_PUSH: f32 = 25.0;
+
+/// Hold a hull lost in a clash between the fleets moves (scaled by
+/// AFTERLIGHT_WAR_SPEED): small, so the fleets' war moves borders over hours
+/// of play, not minutes.
+pub const CLASH_PUSH: f32 = 0.1;
+
+/// What the fleets sink of each other off screen (ai_ship::orders): an
+/// owner's hull lost in its own system weakens its hold there, an
+/// attacker's lost there strengthens it.
+fn clashes_move_borders(
+    mut sim: ResMut<crate::ai_ship::components::WorldSimulation>,
+    mut war: ResMut<BorderWar>,
+    mut map: ResMut<GalaxyMap>,
+    mut out: MessageWriter<SystemChangedHands>,
+    mut notes: MessageWriter<crate::events::ShowNotification>,
+) {
+    if sim.clashes.is_empty() {
+        return;
+    }
+    let clashes = std::mem::take(&mut sim.clashes);
+    let push = CLASH_PUSH * war_speed();
+    for loss in clashes {
+        let Some(owner) = map.systems.iter().find(|s| s.id == loss.system).and_then(|s| s.faction) else { continue };
+        if !TERRITORIAL.contains(&loss.faction) || !TERRITORIAL.contains(&loss.by) {
+            continue;
+        }
+        let amount = if loss.faction == owner || owner.ally() == Some(loss.faction) {
+            -push
+        } else if loss.by == owner || owner.ally() == Some(loss.by) {
+            push
+        } else {
+            continue;
+        };
+        let flips = war.push(&mut map, loss.system, owner, amount);
+        announce(flips, &map, &mut out, &mut notes);
+    }
+}
 
 /// What you destroy weakens its faction's hold on the system you're in.
 fn player_pushes_borders(
