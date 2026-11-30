@@ -245,7 +245,7 @@ fn short(name: &str) -> &str {
 }
 
 /// What a job has you look for in its system.
-fn aim_of(job: &Job) -> Aim {
+pub fn aim_of(job: &Job) -> Aim {
     match job.kind {
         JobKind::Bounty { fleet, .. } | JobKind::Raid { fleet, .. } | JobKind::Escort { fleet, .. } => Aim::Fleet(fleet),
         JobKind::Delivery { .. } | JobKind::Theft { taken: true, .. } => Aim::Port,
@@ -320,7 +320,7 @@ pub fn objective(contacts: &Contacts, work: &Jobs, galaxy: &GalaxyMap, standing:
     at(Some(system), see, Aim::Port, short(&who.name))
 }
 
-fn update_objective(
+pub(crate) fn update_objective(
     contacts: Res<Contacts>,
     work: Res<Jobs>,
     galaxy: Res<GalaxyMap>,
@@ -358,7 +358,7 @@ pub fn how_to_reach_her(progress: &SummitProgress, goal: &SummitObjective, here:
     Some(if here == Some(system) {
         "Dock at the Silence's starport [F], turn to the Comm directory [E], and talk to her [Enter].".to_string()
     } else {
-        "Open the map [M], click that system, close the map and jump [G]. Then dock there [F].".to_string()
+        "Set a course there with [/], then jump with [G]. Then dock there [F].".to_string()
     })
 }
 
@@ -377,15 +377,18 @@ pub struct StoryBeacon(pub String);
 
 /// Keep the story's target where the goal is: the system's starport for
 /// someone to see or cargo to hand over, the middle of a fleet to be found.
-fn place_story_target(
+pub(crate) fn place_story_target(
     mut commands: Commands,
-    objective: Res<SummitObjective>,
+    // The lead being followed (narrative::direction): the story's, or work,
+    // or somewhere to explore.
+    goal: Res<super::direction::Goal>,
     streaming: Res<crate::celestial::resources::SystemStreamingManager>,
     stations: Res<crate::diplomacy::stations::FactionStations>,
     sim: Res<WorldSimulation>,
     mut target: Query<(Entity, &mut Transform, &mut StoryTarget)>,
 ) {
     let here = streaming.loaded_system;
+    let objective = &goal.0;
     let at = objective.system.filter(|s| Some(*s) == here).and_then(|system| match objective.aim {
         Aim::Port => stations.post.filter(|p| p.0 == system).map(|p| p.1),
         Aim::Fleet(fleet) => {
@@ -897,7 +900,7 @@ mod tests {
         c.summit.hailed = true;
         let silence = capital_of(&galaxy, AiShipType::TheSilence).unwrap().0;
         let away = how_to_reach_her(&c.summit, &goal(&c), Some(0)).expect("no word on how to get there");
-        assert!(away.contains("[M]") && away.contains("[G]"), "{away}");
+        assert!(away.contains("[/]") && away.contains("[G]"), "{away}");
         let there = how_to_reach_her(&c.summit, &goal(&c), Some(silence)).unwrap();
         assert!(there.contains("[F]") && there.contains("Comm") && there.contains("[Enter]"), "{there}");
         assert!(away.is_ascii() && there.is_ascii());

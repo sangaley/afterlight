@@ -115,9 +115,13 @@ fn update_expedition_hud(
     streaming: Res<crate::celestial::resources::SystemStreamingManager>,
     ship: Query<&Transform, With<crate::components::Ship>>,
     carriers: Query<(&Transform, &crate::components::LogEntry)>,
-    summit: Res<super::summit::SummitObjective>,
+    // The lead being followed (narrative::direction): the story's line, or
+    // work, or somewhere to explore.
+    goal: Res<super::direction::Goal>,
+    course: (Res<super::course::Course>, Res<crate::celestial::resources::GalaxyMap>),
 ) {
     let Ok((mut text, mut colour, mut vis)) = hud.single_mut() else { return };
+    let summit = &goal.0;
 
     // Only while actually out there. It has no business over the menu or the
     // ending -- nor over the shipyard, where it sat on top of the cargo panel
@@ -159,6 +163,11 @@ fn update_expedition_hud(
     let want = match &summit.line {
         Some(story) => story.clone(),
         None => records,
+    };
+    // A course set (narrative::course): the next jump, under the goal.
+    let want = match super::course::course_line(&course.1, &course.0) {
+        Some(next) => format!("{want}\n{next}"),
+        None => want,
     };
     if **text != want {
         **text = want;

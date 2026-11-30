@@ -2,6 +2,7 @@
 //! simulates rather than through cutscenes.
 
 pub mod beats;
+pub mod course;
 pub mod ending;
 pub mod logs;
 pub mod marlow;
@@ -9,6 +10,7 @@ pub mod news;
 pub mod doppelganger;
 pub mod expedition;
 pub mod dark_scene;
+pub mod direction;
 pub mod front;
 pub mod interference;
 pub mod leads;
@@ -177,6 +179,8 @@ impl Plugin for NarrativePlugin {
         app.add_plugins(summit::SummitPlugin);
         app.add_plugins(marlow::MarlowPlugin);
         app.add_plugins(beats::BeatsPlugin);
+        app.add_plugins(direction::DirectionPlugin);
+        app.add_plugins(course::CoursePlugin);
         app.add_plugins(ending::EndingPlugin);
         app.add_plugins(site::SitePlugin);
         app.add_plugins(leads::LeadsPlugin);
