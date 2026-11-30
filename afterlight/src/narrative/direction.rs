@@ -266,7 +266,7 @@ fn spawn_leads_box(mut commands: Commands, column: Query<Entity, With<crate::ui:
         ))
         .with_children(|b| {
             b.spawn((
-                Text::new("LEADS     [,] next lead"),
+                Text::new("LEADS     [,] next lead   [/] set course"),
                 TextFont { font_size: FontSize::Px(ThemeFonts::CAPTION), ..default() },
                 TextColor(ThemeColors::TEXT_MUTED),
             ));

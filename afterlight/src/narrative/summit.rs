@@ -358,7 +358,7 @@ pub fn how_to_reach_her(progress: &SummitProgress, goal: &SummitObjective, here:
     Some(if here == Some(system) {
         "Dock at the Silence's starport [F], turn to the Comm directory [E], and talk to her [Enter].".to_string()
     } else {
-        "Open the map [M], click that system, close the map and jump [G]. Then dock there [F].".to_string()
+        "Set a course there with [/], then jump with [G]. Then dock there [F].".to_string()
     })
 }
 
@@ -900,7 +900,7 @@ mod tests {
         c.summit.hailed = true;
         let silence = capital_of(&galaxy, AiShipType::TheSilence).unwrap().0;
         let away = how_to_reach_her(&c.summit, &goal(&c), Some(0)).expect("no word on how to get there");
-        assert!(away.contains("[M]") && away.contains("[G]"), "{away}");
+        assert!(away.contains("[/]") && away.contains("[G]"), "{away}");
         let there = how_to_reach_her(&c.summit, &goal(&c), Some(silence)).unwrap();
         assert!(there.contains("[F]") && there.contains("Comm") && there.contains("[Enter]"), "{there}");
         assert!(away.is_ascii() && there.is_ascii());
