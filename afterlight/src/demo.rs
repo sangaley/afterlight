@@ -878,15 +878,22 @@ impl Plugin for DemoPlugin {
                                 *since = 0.0;
                             }
                             1 if *since >= 2.0 && streaming.loaded_system == Some(id) => {
-                                *stage = 2;
                                 let alive = |f: &crate::ai_ship::fleet::SimFleet| {
                                     sim.ships.iter().any(|s| s.fleet == f.id && s.behavior != crate::ai_ship::components::SimBehavior::Dead)
                                 };
-                                let fleets: Vec<_> = sim.fleets.iter().filter(|f| f.system_id == id && alive(f)).collect();
+                                // One out on an order, if any is yet (ai_ship::orders).
+                                let all: Vec<_> = sim.fleets.iter().filter(|f| f.system_id == id && alive(f)).collect();
+                                let ordered: Vec<_> = all.iter().copied().filter(|f| f.order.is_some()).collect();
+                                let fleets = if ordered.is_empty() { all } else { ordered };
                                 let Some(fleet) = fleets.get((time.elapsed_secs() * 1000.0) as usize % fleets.len().max(1)) else {
-                                    warn!("AFTERLIGHT_START_SYSTEM: system {id} has no fleets");
+                                    // The system is given its fleets a moment after it loads.
+                                    if *since > 15.0 {
+                                        warn!("AFTERLIGHT_START_SYSTEM: system {id} has no fleets");
+                                        *stage = 2;
+                                    }
                                     return;
                                 };
+                                *stage = 2;
                                 if let Ok((mut tf, mut v, _)) = ship.single_mut() {
                                     let at = fleet.position + Vec2::new(12_000.0, 0.0);
                                     tf.translation.x = at.x;
