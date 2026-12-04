@@ -346,6 +346,14 @@ pub(crate) fn update_objective(
     }
 }
 
+/// Whether the story wants you to talk to this contact now: the Abbess until
+/// she has asked for the pieces and while she has her first jobs to give,
+/// then whoever holds the step you're on.
+pub fn wanted(contacts: &Contacts, def: &ContactDef) -> bool {
+    let progress = &contacts.summit;
+    (def.id == ABBESS && (!progress.commissioned || errands_open(contacts))) || progress.holds_current(def)
+}
+
 /// The keys for the story's first trip, until the Abbess has been met:
 /// to her system by the map and the jump drive, and once there, to her by
 /// the dock and the Comm directory. None once she has asked for the pieces,
@@ -356,7 +364,9 @@ pub fn how_to_reach_her(progress: &SummitProgress, goal: &SummitObjective, here:
     }
     let system = goal.system?;
     Some(if here == Some(system) {
-        "Dock at the Silence's starport [F], turn to the Comm directory [E], and talk to her [Enter].".to_string()
+        // E only turns a station window's tabs: said first, it sent a player
+        // pressing it in open space, with nothing happening.
+        "She is at the Silence's starport (the orange ABBESS marker). Press [F] there to dock; its window opens on her, and [Enter] talks.".to_string()
     } else {
         "Set a course there with [/], then jump with [G]. Then dock there [F].".to_string()
     })
@@ -902,7 +912,8 @@ mod tests {
         let away = how_to_reach_her(&c.summit, &goal(&c), Some(0)).expect("no word on how to get there");
         assert!(away.contains("[/]") && away.contains("[G]"), "{away}");
         let there = how_to_reach_her(&c.summit, &goal(&c), Some(silence)).unwrap();
-        assert!(there.contains("[F]") && there.contains("Comm") && there.contains("[Enter]"), "{there}");
+        assert!(there.contains("[F]") && there.contains("marker") && there.contains("[Enter]"), "{there}");
+        assert!(!there.contains("[E]"), "told to press E before docking: E only works in a station's window");
         assert!(away.is_ascii() && there.is_ascii());
         c.summit.commissioned = true;
         assert_eq!(how_to_reach_her(&c.summit, &goal(&c), Some(silence)), None, "still explaining after she has asked");
@@ -978,6 +989,11 @@ mod tests {
                 assert_eq!((job.giver.as_str(), job.reward, job.story), (ABBESS, ERRAND_PAY[n as usize], None));
                 assert_eq!(job.status, JobStatus::Offered);
                 assert_ne!(job.system(), here, "errand {n} sends you nowhere");
+                // Never into someone else's home ground to pick a fight.
+                if matches!(job.kind, JobKind::Bounty { .. }) {
+                    let owner = galaxy.systems.iter().find(|s| s.id == job.system()).unwrap().faction;
+                    assert!(owner.is_none_or(|o| o == AiShipType::TheSilence), "errand {n}: a bounty on {owner:?} ground");
+                }
                 assert!(galaxy.systems.iter().any(|s| s.id == job.system()));
                 for text in [&job.title, &job.brief] {
                     assert!(!text.contains('{') && text.is_ascii(), "errand {n}: {text}");

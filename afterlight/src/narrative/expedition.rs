@@ -118,7 +118,7 @@ fn update_expedition_hud(
     // The lead being followed (narrative::direction): the story's line, or
     // work, or somewhere to explore.
     goal: Res<super::direction::Goal>,
-    course: (Res<super::course::Course>, Res<crate::celestial::resources::GalaxyMap>),
+    course: (Res<super::course::Course>, Res<crate::celestial::resources::GalaxyMap>, Res<super::course::Approach>),
 ) {
     let Ok((mut text, mut colour, mut vis)) = hud.single_mut() else { return };
     let summit = &goal.0;
@@ -165,7 +165,7 @@ fn update_expedition_hud(
         None => records,
     };
     // A course set (narrative::course): the next jump, under the goal.
-    let want = match super::course::course_line(&course.1, &course.0) {
+    let want = match super::course::course_line(&course.1, &course.0).or_else(|| super::course::approach_line(&course.2)) {
         Some(next) => format!("{want}\n{next}"),
         None => want,
     };

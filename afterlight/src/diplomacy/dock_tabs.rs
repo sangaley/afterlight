@@ -177,6 +177,28 @@ pub fn dock_tab_keys(
     }
 }
 
+/// A starport where someone the story wants is in the Comm directory opens
+/// on that tab, with them picked: dock, and Enter talks. (It opened on the
+/// market, and the way to the Abbess was E, E, E, then finding her.)
+pub fn open_on_the_story(
+    mut windows: Query<&mut DockTabState, (With<DockingOverlay>, Added<DockTabState>)>,
+    market: Res<MarketEvents>,
+    galaxy: Res<GalaxyMap>,
+    streaming: Res<SystemStreamingManager>,
+    contacts: Res<Contacts>,
+) {
+    let Ok(mut state) = windows.single_mut() else { return };
+    // Only a faction's starport: at a free port the window is for services.
+    let Some(owner) = market.dock_terms.as_ref().and_then(|t| t.faction) else { return };
+    let Some(system) = streaming.loaded_system else { return };
+    let here = contacts::comm_people(&galaxy, &contacts, system, Some(owner));
+    if let Some(i) = here.iter().position(|c| summit::wanted(&contacts, c)) {
+        info!("DOCK: opened on the Comm directory, {} picked", here[i].name);
+        state.tab = DockTab::Comm;
+        state.contact = i;
+    }
+}
+
 /// The window's cargo list: drawn when the window opens and whenever the hold
 /// changes while you're docked.
 pub fn refresh_dock_hold(
@@ -1135,6 +1157,35 @@ mod tests {
         app.update();
         assert!(app.world().resource::<Jobs>().list.is_empty(), "she offered work before she had asked for anything");
         assert!(!app.world().resource::<Contacts>().summit.commissioned);
+    }
+
+    /// Docking where the story's person is opens the window on the Comm
+    /// directory with them picked; anywhere else it opens on the market.
+    #[test]
+    fn a_starport_opens_on_who_the_story_wants() {
+        use crate::resources::DockTerms;
+        let galaxy = crate::celestial::galaxy::generate_galaxy_map(42);
+        let capital = |f: AiShipType| galaxy.systems.iter().find(|s| s.capital && s.faction == Some(f)).unwrap().id;
+        let (silence, hegemony) = (capital(AiShipType::TheSilence), capital(AiShipType::TerranHegemony));
+        let open = |at: u32, owner: AiShipType, contacts: Contacts| {
+            let mut app = App::new();
+            app.insert_resource(MarketEvents { dock_terms: Some(DockTerms { faction: Some(owner), name: "x".into(), standing: "Neutral", buy: 1.0, sell: 1.0 }), ..Default::default() })
+                .insert_resource(crate::celestial::galaxy::generate_galaxy_map(42))
+                .insert_resource(SystemStreamingManager { loaded_system: Some(at), ..default() })
+                .insert_resource(contacts)
+                .add_systems(Update, open_on_the_story);
+            let w = app.world_mut().spawn((DockingOverlay, DockTabState { tab: DockTab::Market, tabs: true, contact: 0, item: 0 })).id();
+            app.update();
+            *app.world().get::<DockTabState>(w).unwrap()
+        };
+        let mut hailed = Contacts::default();
+        hailed.summit.hailed = true;
+        let s = open(silence, AiShipType::TheSilence, hailed.clone());
+        assert_eq!(s.tab, DockTab::Comm, "the Abbess's house opened on the market");
+        let people = contacts::present_at(&galaxy, &hailed, silence, AiShipType::TheSilence);
+        assert_eq!(people[s.contact].id, summit::ABBESS);
+        // Nobody the story wants here: the market, as before.
+        assert_eq!(open(hegemony, AiShipType::TerranHegemony, hailed).tab, DockTab::Market);
     }
 
     /// The military market sells at a Friendly capital and nowhere else:

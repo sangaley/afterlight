@@ -273,8 +273,133 @@ fn drop_course_on_another_pick(pending: Res<PendingGalaxyWarpTarget>, mut course
     }
 }
 
-fn forget_on_new_run(mut course: ResMut<Course>) {
+// ---------------------------------------------------------------------------
+// The last leg: the starport, inside the system
+// ---------------------------------------------------------------------------
+
+/// Farther than this from a starport the goal is at, and the in-system dash
+/// is set to take you there.
+pub const DASH_FROM: f32 = 25_000.0;
+/// How far short of the starport's reach the dash stops.
+const DASH_SHORT: f32 = 2_500.0;
+
+/// The last leg, when the goal is a starport in this system: how far off it
+/// is, and the dash point set for it.
+#[derive(Resource, Debug, Default, Clone, PartialEq)]
+pub struct Approach {
+    /// Kilometres to the starport, while it is far enough to dash.
+    pub far_km: Option<f32>,
+    /// The dash target this set (ui::PendingWarpTarget), to take back.
+    set: Option<Vec2>,
+    /// Just arrived in this system: bring the ship out by the goal's
+    /// starport once its place is known, for this long yet (seconds).
+    drop_into: Option<(u32, f32)>,
+}
+
+/// How long after a jump the drop by the starport may still happen.
+const DROP_WINDOW: f32 = 5.0;
+
+/// Where to dash to, for a starport at `at` reaching `extent`, from `pos`:
+/// just short of docking reach, on your side. None when you're within
+/// `DASH_FROM` of its reach: close enough to fly in (and, a city's reach
+/// being tens of kilometres, measured from its edge, not its middle).
+pub fn dash_point(pos: Vec2, at: Vec2, extent: f32) -> Option<Vec2> {
+    let outside = pos.distance(at) - (extent + DOCK_REACH);
+    (outside > DASH_FROM).then(|| at + (pos - at).normalize_or(Vec2::X) * (extent + DASH_SHORT))
+}
+
+/// How far past its hull a starport takes F to dock (diplomacy::stations).
+const DOCK_REACH: f32 = 3_500.0;
+
+/// The jump lands by the system's outpost; the faction's starport, where the
+/// people are, can be well over a hundred kilometres off (a first player
+/// arrived at Morrow, pressed every key the HUD named, and never found the
+/// Abbess). When the goal is that starport and it's far, the in-system dash
+/// is pointed at it, so G takes you there.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn approach_the_port(
+    goal: Res<super::direction::Goal>,
+    streaming: Res<SystemStreamingManager>,
+    ports: Res<crate::diplomacy::stations::FactionStations>,
+    mut ship: Query<(&mut Transform, &mut crate::components::Velocity, Has<crate::ui::MapWarpCharging>, Has<crate::celestial::components::WarpCharging>), With<crate::components::Ship>>,
+    mut arrived: MessageReader<crate::celestial::events::WarpJumpCompleted>,
+    mut dash: ResMut<crate::ui::PendingWarpTarget>,
+    mut approach: ResMut<Approach>,
+    mut notes: MessageWriter<ShowNotification>,
+) {
+    let here = streaming.loaded_system;
+    let post = ports.post.filter(|p| Some(p.0) == here && goal.0.aim == super::summit::Aim::Port && goal.0.system == here);
+    // A jump into the system the goal's starport is in comes out in its
+    // lane, not by the outpost a hundred kilometres off: the far side of
+    // the system cost a third of the tank to dash across, every visit. The
+    // starport's place is only known once its planet is out, a frame or two
+    // after arrival, so the drop waits for it (a few seconds at most).
+    for jump in arrived.read() {
+        approach.drop_into = jump.system_id.map(|id| (id, DROP_WINDOW));
+    }
+    if let Some((system, left)) = approach.drop_into {
+        let left = left - 1.0 / 60.0;
+        approach.drop_into = (left > 0.0 && here == Some(system)).then_some((system, left));
+        if let (Some((_, at, extent)), Ok((mut tf, mut vel, false, false))) = (post, ship.single_mut()) {
+            let pos = tf.translation.truncate();
+            if let Some(point) = dash_point(pos, at, extent) {
+                info!("COURSE dropped into the starport's lane, {:.0} km nearer", pos.distance(point) / 1000.0);
+                tf.translation.x = point.x;
+                tf.translation.y = point.y;
+                vel.0 = Vec2::ZERO;
+                notes.write(ShowNotification { message: "The drive brings you out by the starport. [F] docks.".into(), notification_type: NotificationType::Info, duration: 5.0 });
+            }
+            approach.drop_into = None;
+        }
+    }
+    let ship = ship.single().map(|(tf, _, dashing, jumping)| (tf, dashing, jumping));
+    let want = match (post, ship) {
+        (Some((_, at, extent)), Ok((tf, dashing, jumping))) if !dashing && !jumping => {
+            let pos = tf.translation.truncate();
+            dash_point(pos, at, extent).map(|p| (p, pos.distance(at) / 1000.0))
+        }
+        _ => None,
+    };
+    let far_km = want.map(|(_, km)| (km / 5.0).round() * 5.0);
+    match want {
+        Some((point, _)) => {
+            // Only into an empty slot or our own: a point the player picked
+            // on the map is theirs.
+            if dash.0.is_none() || dash.0 == approach.set {
+                if dash.0 != Some(point) && approach.set.is_none_or(|s| s.distance(point) > 1_000.0) {
+                    dash.0 = Some(point);
+                    if approach.set.is_none() {
+                        info!("COURSE dash set for the starport, {:.0} km off", pos_km(want));
+                    }
+                    approach.set = Some(point);
+                }
+            }
+        }
+        None => {
+            if let Some(ours) = approach.set.take() {
+                if dash.0 == Some(ours) {
+                    dash.0 = None;
+                }
+            }
+        }
+    }
+    if approach.far_km != far_km {
+        approach.far_km = far_km;
+    }
+}
+
+fn pos_km(want: Option<(Vec2, f32)>) -> f32 {
+    want.map_or(0.0, |w| w.1)
+}
+
+/// The HUD's line for the last leg.
+pub fn approach_line(approach: &Approach) -> Option<String> {
+    approach.far_km.map(|km| format!("The starport is {km:.0} km off: [G] dashes there, then [F] docks."))
+}
+
+fn forget_on_new_run(mut course: ResMut<Course>, mut approach: ResMut<Approach>) {
     *course = Course::default();
+    *approach = Approach::default();
 }
 
 pub struct CoursePlugin;
@@ -282,7 +407,8 @@ pub struct CoursePlugin;
 impl Plugin for CoursePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Course>()
-            .add_systems(Update, (drop_course_on_another_pick, set_course, follow_course).chain().run_if(in_state(GameState::Exploring)))
+            .init_resource::<Approach>()
+            .add_systems(Update, (drop_course_on_another_pick, set_course, follow_course, approach_the_port).chain().run_if(in_state(GameState::Exploring)))
             .add_systems(OnEnter(GameState::MainMenu), forget_on_new_run);
     }
 }
@@ -443,6 +569,95 @@ mod course_tests {
                 assert!(!course.active(), "still on course after arriving");
             }
         }
+    }
+
+    /// Far from the starport the goal is at, the dash is aimed just short of
+    /// its reach, on your side; close to it, nothing is set.
+    #[test]
+    fn a_far_starport_gets_the_dash() {
+        let at = Vec2::new(0.0, 0.0);
+        let far = Vec2::new(140_000.0, 0.0);
+        let p = dash_point(far, at, 9_000.0).expect("no dash 140 km out");
+        assert!((p.x - (9_000.0 + DASH_SHORT)).abs() < 1.0 && p.y.abs() < 1.0, "{p:?}");
+        assert!(p.distance(at) < 9_000.0 + 3_500.0, "the dash stops inside docking reach");
+        assert!(dash_point(Vec2::new(20_000.0, 0.0), at, 9_000.0).is_none(), "dashing a short way");
+        // A big city: 30 km from its middle is already at its edge.
+        assert!(dash_point(Vec2::new(30_000.0, 0.0), at, 24_000.0).is_none(), "dashing when F would dock");
+        let line = approach_line(&Approach { far_km: Some(140.0), ..default() }).unwrap();
+        assert!(line.contains("140 km") && line.contains("[G]") && line.contains("[F]"), "{line}");
+    }
+
+    /// The dash point goes only into an empty slot or one this set; a point
+    /// the player picked on the map stays theirs; and it is taken back once
+    /// the starport is near.
+    #[test]
+    fn the_dash_never_takes_the_players_own_pick() {
+        use crate::components::Ship;
+        let mut app = App::new();
+        let mut goal = super::super::direction::Goal::default();
+        goal.0.system = Some(4);
+        goal.0.aim = super::super::summit::Aim::Port;
+        let mut ports = crate::diplomacy::stations::FactionStations::default();
+        ports.post = Some((4, Vec2::ZERO, 9_000.0));
+        app.insert_resource(goal)
+            .insert_resource(SystemStreamingManager { loaded_system: Some(4), ..default() })
+            .insert_resource(ports)
+            .add_message::<crate::celestial::events::WarpJumpCompleted>()
+            .add_message::<ShowNotification>()
+            .init_resource::<crate::ui::PendingWarpTarget>()
+            .init_resource::<Approach>()
+            .add_systems(Update, approach_the_port);
+        let ship = app.world_mut().spawn((Ship, Transform::from_xyz(140_000.0, 0.0, 0.0), crate::components::Velocity(Vec2::ZERO))).id();
+        app.update();
+        let set = app.world().resource::<crate::ui::PendingWarpTarget>().0.expect("no dash set");
+        assert!(set.x < 15_000.0);
+        assert_eq!(app.world().resource::<Approach>().far_km, Some(140.0));
+        // Arrived near: taken back.
+        app.world_mut().get_mut::<Transform>(ship).unwrap().translation = Vec3::new(12_000.0, 0.0, 0.0);
+        app.update();
+        assert_eq!(app.world().resource::<crate::ui::PendingWarpTarget>().0, None);
+        assert_eq!(app.world().resource::<Approach>().far_km, None);
+        // Far again, but the player has picked somewhere else: theirs stays.
+        app.world_mut().get_mut::<Transform>(ship).unwrap().translation = Vec3::new(140_000.0, 0.0, 0.0);
+        app.world_mut().resource_mut::<crate::ui::PendingWarpTarget>().0 = Some(Vec2::new(0.0, 77_000.0));
+        app.update();
+        assert_eq!(app.world().resource::<crate::ui::PendingWarpTarget>().0, Some(Vec2::new(0.0, 77_000.0)));
+    }
+
+    /// Jumping into the system whose starport is the goal comes out by the
+    /// starport, stopped, at no fuel; any other arrival, and any other goal,
+    /// is left where the drive put it.
+    #[test]
+    fn a_jump_to_the_goals_system_comes_out_by_its_starport() {
+        use crate::components::{Ship, Velocity};
+        let make = |aim: super::super::summit::Aim| {
+            let mut app = App::new();
+            let mut goal = super::super::direction::Goal::default();
+            goal.0.system = Some(4);
+            goal.0.aim = aim;
+            let mut ports = crate::diplomacy::stations::FactionStations::default();
+            ports.post = Some((4, Vec2::ZERO, 9_000.0));
+            app.insert_resource(goal)
+                .insert_resource(SystemStreamingManager { loaded_system: Some(4), ..default() })
+                .insert_resource(ports)
+                .add_message::<crate::celestial::events::WarpJumpCompleted>()
+                .add_message::<ShowNotification>()
+                .init_resource::<crate::ui::PendingWarpTarget>()
+                .init_resource::<Approach>()
+                .add_systems(Update, approach_the_port);
+            let ship = app.world_mut().spawn((Ship, Transform::from_xyz(140_000.0, 0.0, 0.0), Velocity(Vec2::new(500.0, 0.0)))).id();
+            app.world_mut().write_message(crate::celestial::events::WarpJumpCompleted { system_id: Some(4) });
+            app.update();
+            let pos = app.world().get::<Transform>(ship).unwrap().translation.truncate();
+            let vel = app.world().get::<Velocity>(ship).unwrap().0;
+            (pos, vel)
+        };
+        let (pos, vel) = make(super::super::summit::Aim::Port);
+        assert!(pos.length() < 9_000.0 + DOCK_REACH, "not in docking reach after the jump: {pos:?}");
+        assert!(pos.length() > 9_000.0, "dropped inside the starport's hull");
+        assert_eq!(vel, Vec2::ZERO);
+        let (pos, _) = make(super::super::summit::Aim::Nowhere);
+        assert_eq!(pos, Vec2::new(140_000.0, 0.0), "moved for a goal that isn't the starport");
     }
 
     /// Picking another target, or arriving off the route, drops the course.

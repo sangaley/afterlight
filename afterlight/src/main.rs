@@ -22,6 +22,7 @@ mod celestial;
 mod vfx;
 mod spatial;
 mod autoplay;
+mod storybot;
 mod demo;
 mod audio;
 mod debug;
@@ -129,6 +130,7 @@ fn main() {
         .add_plugins(DemoPlugin)
         .add_plugins(demo::CapturePlugin)
         .add_plugins(AutoplayPlugin)
+        .add_plugins(storybot::StoryBotPlugin)
         .add_plugins(DebugPlugin)
         .add_plugins(GameAudioPlugin)
         .add_plugins(GamepadPlugin)
