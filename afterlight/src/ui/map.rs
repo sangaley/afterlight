@@ -284,6 +284,13 @@ struct SceneSystem {
 #[derive(Default)]
 struct Scene {
     systems: Vec<SceneSystem>,
+    /// Every star in the galaxy, found or not (id, galaxy position): the
+    /// territories are cut between them all, so a border doesn't move when
+    /// you find the star beyond it.
+    stars: Vec<(u32, Vec2)>,
+    /// Who holds what, as a picture (`map_territory`), and the galaxy
+    /// rectangle it covers (min, max).
+    territory: Option<(Handle<Image>, Vec2, Vec2)>,
     here: HereFrame,
     here_id: Option<u32>,
     here_name: String,
@@ -617,8 +624,11 @@ fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTar
     // where you last heard it was, and the map forgetting what it took.
     let known = crate::narrative::news::known_map(&world.galaxy_map);
     let now = world.clock.galaxy_time;
+    // AFTERLIGHT_MAP_ALL=1 (a test switch): every system and its holder
+    // shown, to look at the borders of the whole galaxy at once.
+    let all = std::env::var("AFTERLIGHT_MAP_ALL").ok().as_deref() == Some("1");
     let mut systems: Vec<SceneSystem> = known.systems.iter()
-        .filter(|s| s.discovery != SystemDiscovery::Unknown)
+        .filter(|s| all || s.discovery != SystemDiscovery::Unknown)
         .map(|s| chart_system(s, &known, standing, &world.war, Some(s.id) == here_id))
         .collect();
     for sys in &mut systems {
@@ -723,7 +733,7 @@ fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTar
     };
     // Stars found but not heard of are bare dots (narrative::news::known_ids).
     let known_ids = crate::narrative::news::known_ids(&world.galaxy_map);
-    for sys in systems.iter_mut().filter(|s| !s.here && !known_ids.contains(&s.id)) {
+    for sys in systems.iter_mut().filter(|s| !all && !s.here && !known_ids.contains(&s.id)) {
         veil(sys);
     }
 
@@ -732,6 +742,8 @@ fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTar
             .and_then(|id| systems.iter().find(|s| s.id == id))
             .map_or_else(|| "Uncharted space".to_string(), |s| s.name.clone()),
         systems,
+        stars: world.galaxy_map.systems.iter().map(|s| (s.id, s.galaxy_pos)).collect(),
+        territory: None,
         you: here.frame.to_galaxy(you_world),
         here,
         here_id,
@@ -1214,6 +1226,300 @@ fn dark_lobes(id: u32) -> [(f32, f32); 5] {
 }
 
 /// Paint the map. Returns what can be clicked and where.
+/// How far a system's territory reaches where nothing else is nearer.
+const TERRITORY_REACH: f32 = 800_000.0;
+/// Sides of a territory cell where nothing else is near: its round edge.
+const CELL_SIDES: usize = 40;
+
+/// What one side of a territory cell lies against.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CellEdge {
+    /// Open space: nothing nearer within reach.
+    Open,
+    /// The cell of the system with this index.
+    Next(usize),
+}
+
+/// Each system's territory: the space nearer it than any other system, out
+/// to `reach` (a Voronoi cell cut off round the edge). Each corner carries
+/// what the side from it to the next corner lies against, so a border can
+/// be drawn only where the holder changes.
+fn territory_cells(at: &[Vec2], reach: f32) -> Vec<Vec<(Vec2, CellEdge)>> {
+    at.iter()
+        .enumerate()
+        .map(|(i, &center)| {
+            let mut cell: Vec<(Vec2, CellEdge)> = (0..CELL_SIDES)
+                .map(|k| (center + Vec2::from_angle(k as f32 / CELL_SIDES as f32 * std::f32::consts::TAU) * reach, CellEdge::Open))
+                .collect();
+            for (j, &other) in at.iter().enumerate() {
+                if j == i || other.distance(center) > 2.0 * reach || cell.is_empty() {
+                    continue;
+                }
+                // Keep the half nearer `center` (Sutherland-Hodgman, one plane).
+                let normal = (other - center).normalize_or(Vec2::X);
+                let mid = (center + other) / 2.0;
+                let side = |p: Vec2| (p - mid).dot(normal);
+                let mut out = Vec::with_capacity(cell.len() + 2);
+                for k in 0..cell.len() {
+                    let (a, edge) = cell[k];
+                    let (b, _) = cell[(k + 1) % cell.len()];
+                    let (sa, sb) = (side(a), side(b));
+                    let cut = || a + (b - a) * (sa / (sa - sb));
+                    match (sa <= 0.0, sb <= 0.0) {
+                        (true, true) => out.push((a, edge)),
+                        (true, false) => {
+                            out.push((a, edge));
+                            out.push((cut(), CellEdge::Next(j)));
+                        }
+                        (false, true) => out.push((cut(), edge)),
+                        (false, false) => {}
+                    }
+                }
+                cell = out;
+            }
+            cell
+        })
+        .collect()
+}
+
+/// Groups of systems held by one side whose territories touch, each with
+/// its holder: (holder, members' indices).
+fn territory_regions(owners: &[Option<AiShipType>], cells: &[Vec<(Vec2, CellEdge)>]) -> Vec<(AiShipType, Vec<usize>)> {
+    let mut seen = vec![false; owners.len()];
+    let mut out = Vec::new();
+    for start in 0..owners.len() {
+        let Some(owner) = owners[start] else { continue };
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut members = vec![start];
+        let mut k = 0;
+        while k < members.len() {
+            for &(_, edge) in &cells[members[k]] {
+                if let CellEdge::Next(j) = edge {
+                    if !seen[j] && owners[j] == Some(owner) {
+                        seen[j] = true;
+                        members.push(j);
+                    }
+                }
+            }
+            k += 1;
+        }
+        out.push((owner, members));
+    }
+    out
+}
+
+/// Galaxy units to a pixel of the territory picture.
+const TERRITORY_PX: f32 = 16_000.0;
+/// How far a border wanders off the straight line between two systems.
+const BORDER_WANDER: f32 = 110_000.0;
+
+/// Smooth noise in -1..1 (value noise, bilinear), the same for the same
+/// point and seed.
+fn wander_noise(p: Vec2, cell: f32, seed: u32) -> f32 {
+    let g = p / cell;
+    let (x0, y0) = (g.x.floor(), g.y.floor());
+    let (fx, fy) = (g.x - x0, g.y - y0);
+    let corner = |x: f32, y: f32| {
+        let mut h = (x as i32 as u32).wrapping_mul(374_761_393) ^ (y as i32 as u32).wrapping_mul(668_265_263) ^ seed.wrapping_mul(2_246_822_519);
+        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+        (h ^ (h >> 16)) as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let top = corner(x0, y0) + (corner(x0 + 1.0, y0) - corner(x0, y0)) * s(fx);
+    let bottom = corner(x0, y0 + 1.0) + (corner(x0 + 1.0, y0 + 1.0) - corner(x0, y0 + 1.0)) * s(fx);
+    top + (bottom - top) * s(fy)
+}
+
+/// Where a point is taken to be when deciding whose it is: moved a little
+/// by smooth noise, so the borders wander like coastlines instead of
+/// running dead straight between systems.
+fn wandered(p: Vec2) -> Vec2 {
+    let dx = wander_noise(p, 420_000.0, 1) * 0.7 + wander_noise(p, 160_000.0, 2) * 0.3;
+    let dy = wander_noise(p, 420_000.0, 3) * 0.7 + wander_noise(p, 160_000.0, 4) * 0.3;
+    p + Vec2::new(dx, dy) * BORDER_WANDER
+}
+
+/// Who holds each pixel of the galaxy: the nearest star within `reach` of
+/// it decides, and its holder, if you know it, has it. Returns the pixel
+/// grid (row 0 at the top, +y up in the galaxy), its size, and the galaxy
+/// rectangle it covers.
+fn territory_grid(stars: &[(Vec2, Option<AiShipType>)], reach: f32) -> (Vec<Option<AiShipType>>, UVec2, Vec2, Vec2) {
+    if stars.is_empty() {
+        return (Vec::new(), UVec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+    }
+    let min = stars.iter().fold(Vec2::splat(f32::MAX), |m, (p, _)| m.min(*p)) - Vec2::splat(reach + BORDER_WANDER);
+    let max = stars.iter().fold(Vec2::splat(f32::MIN), |m, (p, _)| m.max(*p)) + Vec2::splat(reach + BORDER_WANDER);
+    let size = ((max - min) / TERRITORY_PX).ceil().as_uvec2().min(UVec2::splat(1024)).max(UVec2::ONE);
+    let step = (max - min) / size.as_vec2();
+    let mut grid = Vec::with_capacity((size.x * size.y) as usize);
+    for row in 0..size.y {
+        for col in 0..size.x {
+            let p = Vec2::new(min.x + (col as f32 + 0.5) * step.x, max.y - (row as f32 + 0.5) * step.y);
+            let q = wandered(p);
+            let nearest = stars.iter().min_by(|a, b| a.0.distance_squared(q).total_cmp(&b.0.distance_squared(q))).unwrap();
+            grid.push(if nearest.0.distance(q) <= reach { nearest.1 } else { None });
+        }
+    }
+    (grid, size, min, max)
+}
+
+/// The picture of `territory_grid`: each side's ground a wash of its
+/// colour, edged in it where it meets someone else or open space.
+fn territory_pixels(grid: &[Option<AiShipType>], size: UVec2) -> Vec<u8> {
+    let (w, h) = (size.x as i32, size.y as i32);
+    let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= w || y >= h { None } else { grid[(y * w + x) as usize] };
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let Some(owner) = at(x, y) else { continue };
+            let next = [at(x - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1)];
+            // Two pixels deep against another side, so the line between two
+            // holders reads at a glance; one against open space.
+            let near = [
+                at(x - 2, y), at(x + 2, y), at(x, y - 2), at(x, y + 2),
+                at(x - 1, y - 1), at(x + 1, y - 1), at(x - 1, y + 1), at(x + 1, y + 1),
+            ];
+            let rival = |n: &Option<AiShipType>| n.is_some_and(|o| o != owner);
+            let alpha = if next.iter().any(rival) || near.iter().any(rival) {
+                0.95
+            } else if next.iter().any(|n| n.is_none()) {
+                0.75
+            } else {
+                0.17
+            };
+            let c = faction_map_color(owner).to_srgba();
+            let i = ((y * w + x) * 4) as usize;
+            out[i] = (c.red * 255.0) as u8;
+            out[i + 1] = (c.green * 255.0) as u8;
+            out[i + 2] = (c.blue * 255.0) as u8;
+            out[i + 3] = (alpha * 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Keep the territory picture in the scene, drawn again only when who holds
+/// what (as far as you know) has changed.
+fn map_territory(mut state: ResMut<MapState>, mut images: ResMut<Assets<Image>>, mut kept: Local<Option<(u64, (Handle<Image>, Vec2, Vec2))>>) {
+    if state.scene.territory.is_some() || state.scene.stars.is_empty() {
+        return;
+    }
+    let owned: Vec<(Vec2, Option<AiShipType>)> = state
+        .scene
+        .stars
+        .iter()
+        .map(|&(id, at)| (at, state.scene.systems.iter().find(|s| s.id == id).and_then(|s| s.owner.filter(|_| s.dark < 1.0))))
+        .collect();
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (at, owner) in &owned {
+            (at.x as i64, at.y as i64, owner.map(|o| o as u8)).hash(&mut h);
+        }
+        h.finish()
+    };
+    if let Some((k, picture)) = kept.as_ref() {
+        if *k == key {
+            state.scene.territory = Some(picture.clone());
+            return;
+        }
+    }
+    let (grid, size, min, max) = territory_grid(&owned, TERRITORY_REACH);
+    if grid.is_empty() {
+        return;
+    }
+    let mut image = Image::new(
+        bevy::render::render_resource::Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
+        bevy::render::render_resource::TextureDimension::D2,
+        territory_pixels(&grid, size),
+        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    // Hard pixel edges, as the rest of the game is drawn.
+    image.sampler = bevy::image::ImageSampler::nearest();
+    let picture = (images.add(image), min, max);
+    if let Some((_, (old, ..))) = kept.take() {
+        images.remove(&old);
+    }
+    *kept = Some((key, picture.clone()));
+    state.scene.territory = Some(picture);
+    state.paint_dirty = true;
+}
+
+/// Every side's ground, OpenFront-style: a pixel picture of who holds what
+/// (`map_territory`), filled in its colour and edged where it meets someone
+/// else, and its name over each block of systems it holds. What you haven't charted has
+/// no holder here.
+/// `names`: the names alone (drawn after the systems' own); else the wash
+/// and the lines.
+fn paint_territory(paint: &mut Painter, scene: &Scene, cam: MapCam, stage: Vec2, open: f32, names: bool, placed: &mut Vec<Rect>) {
+    let fade = 1.0 - open;
+    // Cut between every star, found or not; held only where you know who holds it.
+    let stars: Vec<(u32, Vec2)> = if scene.stars.is_empty() { scene.systems.iter().map(|s| (s.id, s.galaxy)).collect() } else { scene.stars.clone() };
+    let charted = |id: u32| scene.systems.iter().find(|s| s.id == id);
+    let owners: Vec<Option<AiShipType>> = stars.iter().map(|&(id, _)| charted(id).and_then(|s| s.owner.filter(|_| s.dark < 1.0))).collect();
+    let positions: Vec<Vec2> = stars.iter().map(|&(_, at)| at).collect();
+    let cells = territory_cells(&positions, TERRITORY_REACH);
+    if names {
+        paint_territory_names(paint, cam, stage, open, &owners, &positions, &cells, placed);
+        return;
+    }
+
+    // The picture of it (`map_territory`), stretched over the galaxy.
+    if let Some((image, min, max)) = &scene.territory {
+        let top_left = cam.to_px(Vec2::new(min.x, max.y), stage);
+        let bottom_right = cam.to_px(Vec2::new(max.x, min.y), stage);
+        let size = bottom_right - top_left;
+        paint.p.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(top_left.x),
+                top: Val::Px(top_left.y),
+                width: Val::Px(size.x),
+                height: Val::Px(size.y),
+                ..default()
+            },
+            ImageNode::new(image.clone()).with_color(Color::WHITE.with_alpha(fade)),
+        ));
+    }
+}
+
+/// Each side's name over each block of systems it holds, while the map is
+/// zoomed out far enough to see the blocks.
+#[allow(clippy::too_many_arguments)]
+fn paint_territory_names(
+    paint: &mut Painter,
+    cam: MapCam,
+    stage: Vec2,
+    open: f32,
+    owners: &[Option<AiShipType>],
+    positions: &[Vec2],
+    cells: &[Vec<(Vec2, CellEdge)>],
+    placed: &mut Vec<Rect>,
+) {
+    if open < 0.5 {
+        for (owner, members) in territory_regions(owners, cells) {
+            let middle = members.iter().map(|&i| positions[i]).sum::<Vec2>() / members.len() as f32;
+            let words = crate::ai_ship::components::faction_display_name(owner).to_uppercase();
+            let width = Painter::label_width(&words, F::CAPTION);
+            let at = cam.to_px(middle, stage);
+            if !paint.on_stage(at, 0.0) {
+                continue;
+            }
+            // Between its systems if there is room; nudged off them if not.
+            for nudge in [0.0, 26.0, -26.0, 48.0, -48.0] {
+                let spot = at + Vec2::new(-width / 2.0, nudge - 8.0);
+                if paint.label(&words, spot, F::CAPTION, faded(faction_map_color(owner), 0.9 * (1.0 - open * 2.0)), placed) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn paint(p: &mut ChildSpawnerCommands, scene: &Scene, cam: MapCam, stage: Vec2, layers: MapLayers, pick: MapPick) -> Vec<Hotspot> {
     let mut spots = Vec::new();
     let mut placed: Vec<Rect> = Vec::new();
@@ -1221,18 +1527,10 @@ fn paint(p: &mut ChildSpawnerCommands, scene: &Scene, cam: MapCam, stage: Vec2, 
     let open = openness(cam.scale);
     let disc_px = SYSTEM_DISC * cam.scale;
 
-    // Territory, under everything: a soft wash of each holder's colour.
+    // Territory, under everything (`paint_territory`): its names come after
+    // the systems', which matter more.
     if layers.territory && open < 0.9 {
-        for sys in scene.systems.iter().filter(|s| s.dark < 1.0) {
-            let Some(owner) = sys.owner else { continue };
-            let at = cam.to_px(sys.galaxy, stage);
-            let radius = (560_000.0 * cam.scale).max(30.0);
-            if !paint.on_stage(at, radius) {
-                continue;
-            }
-            let alpha = (if sys.visited { 0.11 } else { 0.07 }) * (1.0 - open);
-            paint.glow(at, radius, faction_map_color(owner), alpha);
-        }
+        paint_territory(&mut paint, scene, cam, stage, open, false, &mut placed);
     }
 
     // The tear where the summit was: a cluster of dark lobes, no outline,
@@ -1441,6 +1739,11 @@ fn paint(p: &mut ChildSpawnerCommands, scene: &Scene, cam: MapCam, stage: Vec2, 
             let words = sys.name.to_uppercase();
             paint.label(&words, at + Vec2::new(-width, -34.0), F::CAPTION, faded(Color::srgb(1.0, 0.91, 0.66), open), &mut placed);
         }
+    }
+
+    // Who holds what, by name, where the systems have left room.
+    if layers.territory && open < 0.9 {
+        paint_territory(&mut paint, scene, cam, stage, open, true, &mut placed);
     }
 
     // You, on top.
@@ -2371,7 +2674,7 @@ impl Plugin for MapPlugin {
                 toggle_map,
                 map_scroll,
                 map_pick_hook,
-                (map_resized, map_tab, map_buttons, map_mouse, map_camera, map_live, map_repaint, map_tip)
+                (map_resized, map_tab, map_buttons, map_mouse, map_camera, map_live, map_territory, map_repaint, map_tip)
                     .chain()
                     .run_if(is_open),
             )
@@ -2384,6 +2687,70 @@ impl Plugin for MapPlugin {
 
 #[cfg(test)]
 mod tests {
+    /// Each pixel is the nearest star's holder's, nobody's past the reach,
+    /// and the line between two holders is drawn bright on both sides.
+    #[test]
+    fn the_territory_picture_splits_the_ground_between_holders() {
+        let t = Some(AiShipType::TerranHegemony);
+        let c = Some(AiShipType::CorpseStars);
+        let stars = [(Vec2::ZERO, t), (Vec2::new(1_000_000.0, 0.0), c), (Vec2::new(500_000.0, 3_000_000.0), None)];
+        let (grid, size, min, max) = territory_grid(&stars, 800_000.0);
+        assert_eq!(grid.len(), (size.x * size.y) as usize);
+        let cell = |p: Vec2| {
+            let f = (p - min) / (max - min);
+            let (col, row) = ((f.x * size.x as f32) as u32, ((1.0 - f.y) * size.y as f32) as u32);
+            grid[(row * size.x + col) as usize]
+        };
+        assert_eq!(cell(Vec2::new(-100_000.0, 0.0)), t);
+        assert_eq!(cell(Vec2::new(1_100_000.0, 0.0)), c);
+        assert_eq!(cell(Vec2::new(500_000.0, 3_000_000.0)), None, "an unknown holder holds nothing you can see");
+        assert_eq!(cell(Vec2::new(500_000.0, 1_600_000.0)), None, "past the reach of anyone");
+        let pixels = territory_pixels(&grid, size);
+        let edges = pixels.chunks(4).filter(|p| p[3] > 200).count();
+        let fill = pixels.chunks(4).filter(|p| p[3] > 0 && p[3] < 100).count();
+        assert!(edges > 0 && fill > edges, "edges {edges}, fill {fill}");
+    }
+
+    /// A system's territory is the space nearer it than its neighbours, cut
+    /// off round the edge; its sides say what they border.
+    #[test]
+    fn territory_cells_split_the_space_between_neighbours() {
+        let at = [Vec2::ZERO, Vec2::new(600_000.0, 0.0), Vec2::new(5_000_000.0, 0.0)];
+        let cells = territory_cells(&at, 500_000.0);
+        // The two near ones share a border; the far one stands alone.
+        assert!(cells[0].iter().any(|&(_, e)| e == CellEdge::Next(1)));
+        assert!(cells[1].iter().any(|&(_, e)| e == CellEdge::Next(0)));
+        assert!(cells[2].iter().all(|&(_, e)| e == CellEdge::Open));
+        for (i, cell) in cells.iter().enumerate() {
+            for &(p, _) in cell {
+                assert!(p.distance(at[i]) <= 500_000.0 + 1.0);
+                for (j, &other) in at.iter().enumerate() {
+                    assert!(p.distance(at[i]) <= p.distance(other) + 1.0, "cell {i} reaches past the middle toward {j}");
+                }
+            }
+        }
+        // Nowhere does the shared border run beyond the middle line.
+        for &(p, e) in &cells[0] {
+            if e == CellEdge::Next(1) {
+                assert!((p.x - 300_000.0).abs() < 1.0, "{p}");
+            }
+        }
+    }
+
+    /// Touching systems of one holder are one block, named once.
+    #[test]
+    fn territory_regions_join_touching_systems_of_one_holder() {
+        let at = [Vec2::ZERO, Vec2::new(600_000.0, 0.0), Vec2::new(1_200_000.0, 0.0), Vec2::new(1_800_000.0, 0.0), Vec2::new(9_000_000.0, 0.0)];
+        let t = Some(AiShipType::TerranHegemony);
+        let c = Some(AiShipType::CorpseStars);
+        let owners = [t, t, c, None, t];
+        let regions = territory_regions(&owners, &territory_cells(&at, 500_000.0));
+        assert_eq!(regions.len(), 3);
+        assert_eq!(regions[0], (AiShipType::TerranHegemony, vec![0, 1]));
+        assert_eq!(regions[1], (AiShipType::CorpseStars, vec![2]));
+        assert_eq!(regions[2], (AiShipType::TerranHegemony, vec![4]));
+    }
+
     use super::*;
 
     const STAGE: Vec2 = Vec2::new(980.0, 720.0);
