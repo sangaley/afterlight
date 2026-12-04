@@ -70,6 +70,8 @@ pub struct StoryBot {
     /// What was last pressed and why, to catch keys that do nothing.
     last_press: Option<(KeyCode, String, f32)>,
     milestones: Vec<(f32, String)>,
+    /// When the bot last wrote down where it is steering.
+    nav_at: f32,
     /// Friction already written down, and when.
     said: Vec<(String, f32)>,
 }
@@ -122,15 +124,29 @@ impl StoryBot {
 /// Presses and releases what the brain asked for (as autoplay does).
 fn apply_keys(mut keyboard: ResMut<ButtonInput<KeyCode>>, mut bot: ResMut<StoryBot>) {
     let mut want: HashSet<KeyCode> = bot.held.clone();
-    want.extend(bot.taps.drain(..));
+    // A tap on a key already down isn't a press: let it up this frame and
+    // tap it on the next (Space closing a card right after firing).
+    let taps: Vec<KeyCode> = bot.taps.drain(..).collect();
+    for key in taps {
+        if bot.emulated.contains(&key) && !want.contains(&key) {
+            bot.taps.push(key);
+        } else if bot.emulated.contains(&key) {
+            want.remove(&key);
+            bot.taps.push(key);
+        } else {
+            want.insert(key);
+        }
+    }
     for key in bot.emulated.difference(&want).copied().collect::<Vec<_>>() {
         keyboard.release(key);
     }
     for key in &want {
         keyboard.press(*key);
     }
+    // Held keys stay down until the next decision (brain clears them each
+    // beat). Cleared here every frame, W was down one frame in thirty: the
+    // throttle averaged 3% and a planet's pull carried the ship off.
     bot.emulated = want;
-    bot.held.clear();
 }
 
 fn apply_aim(mut input: ResMut<InputState>, bot: Res<StoryBot>) {
@@ -194,7 +210,12 @@ fn brain(
     ports: (Query<(&Transform, &StationAnchor, &AiShipState), With<StationCore>>, Res<crate::diplomacy::stations::FactionStations>),
     ships: Query<(&Transform, &AiShipState, Option<&FleetMember>, Option<&AiShipTarget>), (With<AiShip>, Without<AiShipWreck>)>,
     windows: Query<&DockTabState, With<DockingOverlay>>,
+    extra: (
+        Query<&Transform, (With<crate::narrative::beats::ErrandRaider>, Without<AiShipWreck>, Without<Ship>)>,
+        Query<&Transform, (With<crate::narrative::summit::StoryBeacon>, Without<Ship>, Without<crate::narrative::beats::ErrandRaider>)>,
+    ),
     tutorial: Option<ResMut<crate::tutorial::Tutorial>>,
+    supply: (Res<crate::resources::FuelState>, Res<crate::world::home_base::SystemStations>),
     mut exit: MessageWriter<AppExit>,
 ) {
     let (contacts, work, goal, course, currency, approach) = story;
@@ -218,6 +239,7 @@ fn brain(
         bot.milestone(format!("piece {n} of the record"));
     }
     if bot.done {
+        bot.held.clear();
         return;
     }
     if summit.done >= bot.until || bot.t > bot.deadline {
@@ -256,6 +278,7 @@ fn brain(
         return;
     }
     bot.beat = 0.0;
+    bot.held.clear();
 
     // A card up: read it, then close it.
     if let Some((title, text)) = cards.pending.first() {
@@ -299,7 +322,40 @@ fn brain(
                 engage(&mut bot, pos, vel, at);
                 return;
             }
-            flight(&mut bot, &goal.0, &course, &streaming, pos, vel, (&ports.0, &ports.1), &ships, approach.far_km.is_some());
+            // Short of fuel for the next jump: a berth here tops it up.
+            let refuel = course
+                .hops
+                .first()
+                .filter(|_| course.active())
+                .map(|hop| crate::narrative::course::fuel_for(&galaxy, streaming.current_galaxy_pos, std::slice::from_ref(hop)))
+                .filter(|need| *need > supply.0.current_fuel)
+                .and_then(|_| supply.1.sites.iter().min_by(|a, b| a.pos.distance(pos).total_cmp(&b.pos.distance(pos))))
+                .map(|s| (s.pos, s.dock_range()));
+            if let Some((at, range)) = refuel.filter(|_| goal.0.system != streaming.loaded_system) {
+                if pos.distance(at) < range - 300.0 {
+                    bot.hold(KeyCode::ShiftLeft);
+                    bot.tap(KeyCode::KeyF, "dock: not enough fuel for the next jump");
+                } else {
+                    fly_to(&mut bot, pos, vel, at, range - 800.0);
+                }
+                return;
+            }
+            flight(&mut bot, &goal.0, &course, &streaming, pos, vel, (&ports.0, &ports.1), &ships, approach.far_km.is_some(), (&extra.0, &extra.1));
+            // Where it is steering, now and then: a stuck flight reads off this.
+            if bot.t - bot.nav_at > 20.0 {
+                bot.nav_at = bot.t;
+                let near = |q: &mut dyn Iterator<Item = Vec2>| q.map(|p| p.distance(pos)).fold(f32::INFINITY, f32::min);
+                let beacon = near(&mut extra.1.iter().map(|t| t.translation.truncate()));
+                let raider = near(&mut extra.0.iter().map(|t| t.translation.truncate()));
+                let facing = (tf.rotation * Vec3::X).truncate();
+                let mut keys: Vec<String> = bot.held.iter().map(|k| format!("{k:?}")).collect();
+                keys.sort();
+                let msg = format!(
+                    "goal {:?} aim {:?} | at ({:.0},{:.0}) speed {:.0} facing ({:.2},{:.2}) want {:?} | beacon {:.0} raider {:.0} | holding {}",
+                    goal.0.system, goal.0.aim, pos.x, pos.y, vel.length(), facing.x, facing.y, bot.aim.map(|a| (a.x * 100.0).round() / 100.0), beacon, raider, keys.join(",")
+                );
+                bot.log("nav", &msg);
+            }
         }
         _ => {}
     }
@@ -316,6 +372,10 @@ fn flight(
     ports: (&Query<(&Transform, &StationAnchor, &AiShipState), With<StationCore>>, &crate::diplomacy::stations::FactionStations),
     ships: &Query<(&Transform, &AiShipState, Option<&FleetMember>, Option<&AiShipTarget>), (With<AiShip>, Without<AiShipWreck>)>,
     far: bool,
+    extra: (
+        &Query<&Transform, (With<crate::narrative::beats::ErrandRaider>, Without<AiShipWreck>, Without<Ship>)>,
+        &Query<&Transform, (With<crate::narrative::summit::StoryBeacon>, Without<Ship>, Without<crate::narrative::beats::ErrandRaider>)>,
+    ),
 ) {
     let Some(system) = goal.system else {
         bot.hold(KeyCode::ShiftLeft);
@@ -348,7 +408,7 @@ fn flight(
             // you come near (diplomacy::stations, the same place the edge
             // marker points at).
             let Some((_, at, extent)) = ports.1.post.filter(|p| Some(p.0) == streaming.loaded_system) else {
-                bot.log("FRICTION", "the goal is a starport and this system has none");
+                bot.log("note", "the goal is a starport and none is known here yet");
                 return;
             };
             // Once built, its own reach is what docking checks.
@@ -384,8 +444,17 @@ fn flight(
                 None => bot.hold(KeyCode::ShiftLeft),
             }
         }
-        // A survey, a wait: being here is the work.
-        Aim::Nowhere => bot.hold(KeyCode::ShiftLeft),
+        // A fight that came to you, a wreck to find, or a wait.
+        Aim::Nowhere => {
+            let nearest = |points: &mut dyn Iterator<Item = Vec2>| points.min_by(|a, b| a.distance(pos).total_cmp(&b.distance(pos)));
+            if let Some(at) = nearest(&mut extra.0.iter().map(|t| t.translation.truncate())) {
+                engage(bot, pos, vel, at);
+            } else if let Some(at) = nearest(&mut extra.1.iter().map(|t| t.translation.truncate())) {
+                fly_to(bot, pos, vel, at, 1_200.0);
+            } else {
+                bot.hold(KeyCode::ShiftLeft);
+            }
+        }
     }
 }
 
@@ -517,6 +586,7 @@ impl Plugin for StoryBotPlugin {
             card_up: 0.0,
             last_press: None,
             milestones: Vec::new(),
+            nav_at: 0.0,
             said: Vec::new(),
         };
         bot.log("start", &format!("playing the story until {} piece(s) of the record", bot.until));

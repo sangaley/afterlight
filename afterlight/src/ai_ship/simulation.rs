@@ -2447,11 +2447,14 @@ mod population_tests {
         ensure_system_population(&mut sim, &galaxy, system.id);
         assert_eq!(refill_system(&mut sim, &galaxy, system, None, &mut rng), None, "a full system was sent more");
 
-        // All but one of the navy's fleets are lost.
+        // All but one of the navy's fleets are lost, and all but one ship of
+        // that: sizes are random, and a navy can be a single fleet of nine.
         let theirs: Vec<u32> = sim.fleets.iter().filter(|f| f.faction == AiShipType::TerranHegemony).map(|f| f.id).collect();
         for id in theirs.iter().skip(1) {
             sim.remove_fleet(*id);
         }
+        let mut kept = false;
+        sim.ships.retain(|s| s.faction != AiShipType::TerranHegemony || !std::mem::replace(&mut kept, true));
         let left = sim.ships.iter().filter(|s| s.faction == AiShipType::TerranHegemony).count();
         let target = owner_target(system, crate::celestial::territory::depth_of(&galaxy, system.id));
         assert!((left as f32) < target as f32 * REFILL_BELOW, "{left} of {target} left: not a loss to test with");

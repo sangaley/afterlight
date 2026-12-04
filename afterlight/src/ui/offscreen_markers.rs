@@ -36,8 +36,10 @@ pub struct EdgeInsets {
 /// Top clears the 65px vitals bar by the marker's half-height and a margin;
 /// bottom clears the action toolbar, which stands 30px up and ~45px tall --
 /// at 72/64 a marker's range label sat on the bar's bottom line or on the
-/// Map/Systems buttons.
-pub const INSETS: EdgeInsets = EdgeInsets { left: 34.0, right: 34.0, top: 90.0, bottom: 100.0 };
+/// Map/Systems buttons. The top also clears the story's line under the vitals
+/// (two lines, to about 130px): at 90 a marker straight ahead -- the
+/// Meridian's, the one the line was talking about -- sat under its text.
+pub const INSETS: EdgeInsets = EdgeInsets { left: 34.0, right: 34.0, top: 150.0, bottom: 100.0 };
 
 /// One marker on screen, pointing at `target`.
 #[derive(Component)]

@@ -435,6 +435,7 @@ fn the_abbess_has_more_work(
     mut contacts: ResMut<Contacts>,
     mut work: ResMut<Jobs>,
     world: (Res<WorldSimulation>, Res<GalaxyMap>, Res<BorderWar>),
+    streaming: Option<Res<crate::celestial::resources::SystemStreamingManager>>,
     mut notes: MessageWriter<crate::events::ShowNotification>,
 ) {
     // Read through Deref so a quiet frame doesn't mark Contacts changed.
@@ -454,7 +455,10 @@ fn the_abbess_has_more_work(
     // With her house gone there is nowhere to send you from: the rest wait
     // until you ask her over a relay.
     let Some((home, _)) = capital_of(galaxy, AiShipType::TheSilence) else { return };
-    let at = jobs::World { sim, galaxy, war, here: home };
+    // Offered where you are, the last job just done: sent from her house,
+    // the wreck could be laid in the very system the raiders were.
+    let here = streaming.and_then(|s| s.loaded_system).unwrap_or(home);
+    let at = jobs::World { sim, galaxy, war, here };
     let mut job = jobs::errand_offer(done, &at, &mut rand::thread_rng());
     // Cargo can't come aboard over the comm.
     if matches!(job.kind, JobKind::Delivery { .. }) {
@@ -974,31 +978,43 @@ mod tests {
         // Each is real work, hers, at its fixed pay, somewhere that exists
         // and isn't the room you're standing in -- in an empty galaxy and a
         // populated one.
-        let galaxy = crate::celestial::galaxy::generate_galaxy_map(42);
-        let here = capital_of(&galaxy, AiShipType::TheSilence).unwrap().0;
+        // Each after the first is offered wherever the last one ended, over
+        // the comm, so that's where it's asked from here too; and over many
+        // maps, since a run's map is its own.
+        let war = BorderWar::default();
+        let empty = WorldSimulation::default();
+        for seed in [42u64, 1, 2, 3, 7, 11, 19, 23, 99, 1234] {
+        let galaxy = crate::celestial::galaxy::generate_galaxy_map(seed);
+        let capital = capital_of(&galaxy, AiShipType::TheSilence).unwrap().0;
         let mut full = WorldSimulation::default();
-        crate::ai_ship::simulation::ensure_system_population(&mut full, &galaxy, here);
-        for n in crate::celestial::galaxy::nearest_neighbors(&galaxy, here, 3) {
+        crate::ai_ship::simulation::ensure_system_population(&mut full, &galaxy, capital);
+        for n in crate::celestial::galaxy::nearest_neighbors(&galaxy, capital, 3) {
             crate::ai_ship::simulation::ensure_system_population(&mut full, &galaxy, n);
         }
-        let war = BorderWar::default();
-        for sim in [&WorldSimulation::default(), &full] {
-            let at = jobs::World { sim, galaxy: &galaxy, war: &war, here };
+        for sim in [&empty, &full] {
+            let mut here = capital;
             for n in 0..ERRANDS {
+                let at = jobs::World { sim, galaxy: &galaxy, war: &war, here };
                 let job = jobs::errand_offer(n, &at, &mut rand::thread_rng());
                 assert_eq!((job.giver.as_str(), job.reward, job.story), (ABBESS, ERRAND_PAY[n as usize], None));
                 assert_eq!(job.status, JobStatus::Offered);
                 assert_ne!(job.system(), here, "errand {n} sends you nowhere");
-                // Never into someone else's home ground to pick a fight.
-                if matches!(job.kind, JobKind::Bounty { .. }) {
-                    let owner = galaxy.systems.iter().find(|s| s.id == job.system()).unwrap().faction;
-                    assert!(owner.is_none_or(|o| o == AiShipType::TheSilence), "errand {n}: a bounty on {owner:?} ground");
+                // Never into someone else's home ground.
+                let owner = galaxy.systems.iter().find(|s| s.id == job.system()).unwrap().faction;
+                assert!(owner.is_none_or(|o| o == AiShipType::TheSilence), "errand {n}: sent onto {owner:?} ground");
+                // Each is real work of its own kind: cargo, a fight, a wreck.
+                let kind = crate::diplomacy::talk::kind_name(&job.kind);
+                assert_eq!(kind, ["delivery", "strike", "recover"][n as usize], "errand {n} fell back to {kind}");
+                if let JobKind::Strike { target, needed, .. } = job.kind {
+                    assert_eq!((target, needed), (jobs::ERRAND_RAIDERS, jobs::ERRAND_RAIDER_COUNT));
                 }
                 assert!(galaxy.systems.iter().any(|s| s.id == job.system()));
                 for text in [&job.title, &job.brief] {
                     assert!(!text.contains('{') && text.is_ascii(), "errand {n}: {text}");
                 }
+                here = job.system();
             }
+        }
         }
     }
 

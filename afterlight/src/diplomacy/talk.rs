@@ -62,6 +62,7 @@ pub fn kind_name(kind: &JobKind) -> &'static str {
         JobKind::Strike { .. } => "strike",
         JobKind::Handoff { .. } => "handoff",
         JobKind::Theft { .. } => "theft",
+        JobKind::Recover { .. } => "recover",
     }
 }
 
