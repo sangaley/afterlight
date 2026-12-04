@@ -64,6 +64,9 @@ pub enum JobKind {
     /// the giver: destroy one of their ships in `system`, and the sealed
     /// crate comes aboard; then dock at the giver's station in `to_system`.
     Theft { system: u32, victim: AiShipType, signature: String, taken: bool, to_system: u32 },
+    /// Find a wreck in `system` (narrative::beats places it when you arrive)
+    /// and come alongside it to read its recorder: the Abbess's third job.
+    Recover { system: u32, found: bool },
 }
 
 /// A step of the Summit Record, and which way the player chose to take it.
@@ -112,7 +115,8 @@ impl Job {
             | JobKind::HoldTheLine { system, .. }
             | JobKind::Survey { system, .. }
             | JobKind::Strike { system, .. }
-            | JobKind::Handoff { system, .. } => system,
+            | JobKind::Handoff { system, .. }
+            | JobKind::Recover { system, .. } => system,
             JobKind::Delivery { to_system, .. } => to_system,
             JobKind::Theft { system, taken, to_system, .. } => if taken { to_system } else { system },
         }
@@ -134,6 +138,8 @@ impl Job {
             JobKind::Handoff { seconds, .. } => format!("{:.0}/{:.0}s waiting", seconds, HANDOFF_SECONDS),
             JobKind::Theft { taken: false, victim, .. } => format!("take it off a {} ship", faction_display_name(*victim)),
             JobKind::Theft { taken: true, .. } => "crate aboard: dock to hand it over".into(),
+            JobKind::Recover { found: false, .. } => "find the wreck, come alongside".into(),
+            JobKind::Recover { found: true, .. } => "recorder read".into(),
         }
     }
 }
@@ -650,8 +656,9 @@ pub fn story_offer(step: u8, forced: bool, def: &ContactDef, world: &World, rng:
     }
 }
 
-/// The biggest fleet the Abbess will send a new ship after, in blocks.
-const ERRAND_BOUNTY_BLOCKS: u32 = 1_600;
+/// Who harasses the pilgrims in the Abbess's second job, and how many.
+pub const ERRAND_RAIDERS: AiShipType = AiShipType::RecursiveKingdom;
+pub const ERRAND_RAIDER_COUNT: u32 = 2;
 
 /// The Abbess's first jobs (narrative::summit::ERRANDS of them, `n` from 0):
 /// ordinary work at fixed pay, written against the galaxy as it is, so the
@@ -689,6 +696,15 @@ pub fn errand_offer(n: u8, world: &World, rng: &mut impl Rng) -> Job {
     };
     let mut near = vec![world.here];
     near.extend(crate::celestial::galaxy::nearest_neighbors(world.galaxy, world.here, 3));
+    // The Silence's own ground, or no one's: never somewhere that shoots a
+    // stranger on sight (a story bot sent into a faction's home system to
+    // pick a fight met its patrol, its guard and a hunter wing at once).
+    let quiet = |id: u32| world.galaxy.systems.iter().find(|s| s.id == id).is_some_and(|s| s.faction.is_none_or(|o| o == AiShipType::TheSilence));
+    // The nearest quiet, lit system that isn't here. Searched over the whole
+    // map: the next errand is offered wherever the last one ended, and three
+    // neighbours of Ilex can all be someone else's ground.
+    let by_distance = |a: &u32, b: &u32| pos_of(*a).distance(here_pos).total_cmp(&pos_of(*b).distance(here_pos));
+    let calm = |skip: Option<u32>| world.galaxy.systems.iter().map(|s| s.id).filter(|id| *id != world.here && Some(*id) != skip && lit(*id) && quiet(*id)).min_by(by_distance);
 
     match (n, d.errands.get(n as usize)) {
         // Cargo to another house of the Silence, the nearest.
@@ -710,50 +726,35 @@ pub fn errand_offer(n: u8, world: &World, rng: &mut impl Rng) -> Job {
                 );
             }
         }
-        // The smallest fleet near her that is the Silence's enemy.
+        // Raiders on the pilgrims' lane: a band of the lightest raiders there
+        // are, met when you arrive (narrative::beats::stage_errand_raiders),
+        // in a system of the Silence's or no one's. A fight a new ship wins.
         (1, Some(e)) => {
-            let target = world
-                .sim
-                .fleets
-                .iter()
-                .filter(|f| near.contains(&f.system_id) && lit(f.system_id) && f.mission == Mission::None)
-                // On the Silence's own ground, or no one's: not a patrol at
-                // home in a system that shoots strangers on sight. A story
-                // bot sent to "quiet" one at home in the Collective's space
-                // met the patrol, the system's guard and a hunter wing, and
-                // a new ship doesn't come back from that.
-                .filter(|f| world.galaxy.systems.iter().find(|s| s.id == f.system_id).is_some_and(|s| s.faction.is_none_or(|o| o == AiShipType::TheSilence)))
-                .filter(|f| matches!(f.kind, FleetKind::Patrol | FleetKind::Raiders))
-                .filter(|f| factions_hostile(AiShipType::TheSilence, f.faction) && !alive(f.id).is_empty())
-                .filter(|f| !crate::celestial::territory::ROAMING.contains(&f.faction))
-                .filter(|f| blocks(f.id) <= ERRAND_BOUNTY_BLOCKS)
-                .min_by_key(|f| blocks(f.id));
-            if let Some(f) = target {
-                let what = if f.kind == FleetKind::Raiders { "raider band" } else { "patrol" };
-                let who = a_fleet_of(f.faction, what);
-                let hulls = alive(f.id).len();
+            if let Some(system) = calm(None) {
                 return job(
-                    JobKind::Bounty { fleet: f.id, system: f.system_id },
-                    words(&e.title, f.system_id, "", &who, hulls),
-                    words(&e.brief, f.system_id, "", &who, hulls),
+                    JobKind::Strike { system, target: ERRAND_RAIDERS, kills: 0, needed: ERRAND_RAIDER_COUNT },
+                    words(&e.title, system, "", "", ERRAND_RAIDER_COUNT as usize),
+                    words(&e.brief, system, "", "", ERRAND_RAIDER_COUNT as usize),
                 );
             }
         }
-        // A minute in the system that lies most nearly between her and the
-        // Princes: the errand ends on the road to the first piece.
+        // The Meridian: a ship of the Halyard's own yard, gone quiet on the
+        // road to the Princes. Her wreck is placed when you arrive; come
+        // alongside and her recorder is read.
         (2, Some(e)) => {
             let princes = summit::contact_of(1).and_then(|c| summit::capital_of(world.galaxy, c.faction)).map(|(id, _)| id);
-            if let Some(princes) = princes {
-                let mut road = crate::celestial::galaxy::nearest_neighbors(world.galaxy, world.here, 4);
-                road.extend(crate::celestial::galaxy::nearest_neighbors(world.galaxy, princes, 4));
-                let detour = |id: u32| pos_of(id).distance(here_pos) + pos_of(id).distance(pos_of(princes));
-                let best = road
-                    .into_iter()
-                    .filter(|id| *id != world.here && *id != princes && lit(*id))
-                    .min_by(|a, b| detour(*a).total_cmp(&detour(*b)));
-                if let Some(system) = best {
-                    return job(JobKind::Survey { system, seconds: 0.0 }, words(&e.title, system, "", "", 0), words(&e.brief, system, "", "", 0));
-                }
+            let mut road = crate::celestial::galaxy::nearest_neighbors(world.galaxy, world.here, 4);
+            if let Some(p) = princes {
+                road.extend(crate::celestial::galaxy::nearest_neighbors(world.galaxy, p, 4));
+            }
+            let detour = |id: u32| pos_of(id).distance(here_pos) + princes.map_or(0.0, |p| pos_of(id).distance(pos_of(p)));
+            let best = road
+                .into_iter()
+                .filter(|id| *id != world.here && Some(*id) != princes && lit(*id) && quiet(*id))
+                .min_by(|a, b| detour(*a).total_cmp(&detour(*b)))
+                .or_else(|| calm(princes));
+            if let Some(system) = best {
+                return job(JobKind::Recover { system, found: false }, words(&e.title, system, "", "", 0), words(&e.brief, system, "", "", 0));
             }
         }
         _ => {}
@@ -801,6 +802,11 @@ const FAILED_REGARD: f32 = -5.0;
 /// Border control a won fight buys the giver.
 const DONE_PUSH: f32 = 6.0;
 
+/// The kills of staged errand raiders, for the Abbess's jobs only.
+fn job_errand<'a>(giver: &str, kills: &'a [AiShipType]) -> &'a [AiShipType] {
+    if giver == crate::narrative::summit::ABBESS { kills } else { &[] }
+}
+
 /// Keep every job in hand up to date, and settle the ones that are done or
 /// lost.
 #[allow(clippy::too_many_arguments)]
@@ -813,7 +819,7 @@ pub fn track_jobs(
     mut currency: ResMut<Currency>,
     player: Query<(Entity, &Transform), With<crate::components::Ship>>,
     mut deaths: MessageReader<crate::events::AiShipDestroyed>,
-    victims: Query<&crate::ai_ship::components::AiShipState>,
+    victims: Query<(&crate::ai_ship::components::AiShipState, Has<crate::narrative::beats::ErrandRaider>)>,
     mut notes: MessageWriter<crate::events::ShowNotification>,
     mut story: MessageWriter<SummitStepWon>,
 ) {
@@ -821,10 +827,21 @@ pub fn track_jobs(
     let dt = time.delta_secs();
     let here = streaming.loaded_system;
     let you = player.single().ok();
-    // Kills you made this frame, by faction, in the system you're in.
+    // Kills you made this frame, by faction, in the system you're in. The
+    // raiders staged for the Abbess's job count however they die: a Silence
+    // patrol finishing one off mustn't leave the job one short for good.
+    let mut errand_kills = Vec::new();
     let kills: Vec<AiShipType> = deaths
         .read()
-        .filter(|d| victims.get(d.entity).is_ok_and(|s| you.is_some_and(|(p, _)| s.last_attacker == Some(p))))
+        .filter(|d| {
+            victims.get(d.entity).is_ok_and(|(s, staged)| {
+                let yours = you.is_some_and(|(p, _)| s.last_attacker == Some(p));
+                if staged && !yours {
+                    errand_kills.push(d.ship_type);
+                }
+                yours
+            })
+        })
         .map(|d| d.ship_type)
         .collect();
     // The run's own count (narrative::story), for what the ending says of you.
@@ -918,7 +935,7 @@ pub fn track_jobs(
             }
             JobKind::Strike { system, target, kills: k, needed } => {
                 if here == Some(*system) {
-                    *k += kills.iter().filter(|v| **v == *target).count() as u32;
+                    *k += kills.iter().chain(job_errand(&job.giver, &errand_kills)).filter(|v| **v == *target).count() as u32;
                 }
                 (*k >= *needed).then_some(true)
             }
@@ -941,6 +958,8 @@ pub fn track_jobs(
                 }
                 None
             }
+            // Read when you come alongside the wreck (narrative::beats).
+            JobKind::Recover { found, .. } => found.then_some(true),
             // Settled at the dock (deliver_cargo).
             JobKind::Delivery { .. } => None,
         };

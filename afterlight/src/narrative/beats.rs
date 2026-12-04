@@ -37,7 +37,9 @@ use super::marlow::MarlowMoment;
 use super::reader::LogQueue;
 
 /// How near the wreck of the Meridian is put, and how near you have to come
-/// to read her recorder.
+/// to read her recorder: hull to hull. Counted between centres, two hulls
+/// the Halyard's size touched at 3.5 km, and a ship pressed against her
+/// wreck pushed it along and never read a thing.
 const MERIDIAN_OUT: std::ops::Range<f32> = 9_000.0..13_000.0;
 const RECORDER_RANGE: f32 = 2_500.0;
 /// Not laid on a station's doorstep.
@@ -147,6 +149,105 @@ pub fn fit_moment(cards: &LogQueue, training: bool, you: Entity, here: Vec2, mut
         && !guns.any(|(at, target)| target == Some(you) && at.distance(here) < crate::crew::walking::COMBAT_RANGE)
 }
 
+/// A spot a wreck can lie in, some way off from `here` and clear of every
+/// station. None if the one rolled is crowded (try again next frame).
+fn clear_spot(here: Vec2, stations: &crate::world::home_base::SystemStations, ports: &crate::diplomacy::stations::FactionStations) -> Option<Vec2> {
+    let mut rng = rand::thread_rng();
+    let angle = rand::Rng::gen_range(&mut rng, 0.0..std::f32::consts::TAU);
+    let spot = here + Vec2::from_angle(angle) * rand::Rng::gen_range(&mut rng, MERIDIAN_OUT);
+    let crowded = stations.sites.iter().any(|s| s.pos.distance(spot) < STATION_KEEP_CLEAR)
+        || ports.post.is_some_and(|(_, at, extent)| at.distance(spot) < STATION_KEEP_CLEAR + extent);
+    (!crowded).then_some(spot)
+}
+
+/// Lay the Meridian's wreck at `spot`: built as the Halyard is (the same
+/// yard, the same year), or as a plain hulk if the yard has no copy of the
+/// Halyard yet. Marked at the edge of the screen until her recorder is read.
+fn spawn_meridian(commands: &mut Commands, registry: &crate::building::registry::ModuleRegistry, assets: &AssetServer, spot: Vec2, system: u32) {
+    let hulk = crate::ai_ship::spawner::spawn_mirror_ship(MERIDIAN_HULL, spot, commands, registry, assets)
+        .unwrap_or_else(|| crate::ai_ship::spawner::spawn_ai_ship(MERIDIAN_HULL, spot, commands, registry, assets));
+    commands.entity(hulk).remove::<crate::ai_ship::components::MirrorShip>().try_insert((
+        Meridian,
+        super::summit::StoryBeacon("Meridian".into()),
+        super::dark_scene::FrozenHulk,
+        StarSystemMember { system_id: system },
+    ));
+}
+
+/// The Abbess's third job is the Meridian (diplomacy::jobs::errand_offer):
+/// arrive in its system and her wreck is there, some way off, marked.
+#[allow(clippy::type_complexity)]
+fn place_the_meridian(
+    mut commands: Commands,
+    work: Res<crate::diplomacy::jobs::Jobs>,
+    streaming: Res<crate::celestial::resources::SystemStreamingManager>,
+    player: Query<&Transform, With<Ship>>,
+    wrecks: Query<(), With<Meridian>>,
+    places: (Res<crate::world::home_base::SystemStations>, Res<crate::diplomacy::stations::FactionStations>),
+    art: (Res<crate::building::registry::ModuleRegistry>, Res<AssetServer>),
+) {
+    let Some(here) = streaming.loaded_system else { return };
+    let wanted = work.active().any(|j| matches!(j.kind, crate::diplomacy::jobs::JobKind::Recover { system, found: false } if system == here));
+    if !wanted || !wrecks.is_empty() {
+        return;
+    }
+    let Ok(you) = player.single() else { return };
+    let Some(spot) = clear_spot(you.translation.truncate(), &places.0, &places.1) else { return };
+    spawn_meridian(&mut commands, &art.0, &art.1, spot, here);
+    info!("ERRAND the Meridian's wreck lies {:.0} u out", spot.distance(you.translation.truncate()));
+}
+
+/// Marks the raiders the Abbess's second job sends you after.
+#[derive(Component)]
+pub struct ErrandRaider;
+
+/// The Abbess's second job: raiders on the pilgrims' lane. Arrive in its
+/// system and they are there, the lightest raiders there are, coming at you.
+#[allow(clippy::type_complexity)]
+fn stage_errand_raiders(
+    mut commands: Commands,
+    work: Res<crate::diplomacy::jobs::Jobs>,
+    streaming: Res<crate::celestial::resources::SystemStreamingManager>,
+    player: Query<&Transform, With<Ship>>,
+    raiders: Query<(), With<ErrandRaider>>,
+    art: (Res<crate::building::registry::ModuleRegistry>, Res<AssetServer>),
+    mut staged_in: Local<Option<u32>>,
+) {
+    let here = streaming.loaded_system;
+    if *staged_in != here && raiders.is_empty() {
+        *staged_in = None;
+    }
+    let Some(system) = here else { return };
+    let left = work.active().filter(|j| j.giver == super::summit::ABBESS).find_map(|j| match j.kind {
+        crate::diplomacy::jobs::JobKind::Strike { system: s, target, kills, needed } if s == system => Some((target, needed.saturating_sub(kills))),
+        _ => None,
+    });
+    let Some((faction, left)) = left else { return };
+    if left == 0 || *staged_in == Some(system) || !raiders.is_empty() {
+        return;
+    }
+    let Ok(you) = player.single() else { return };
+    let here_pos = you.translation.truncate();
+    let ahead = (you.rotation * Vec3::X).truncate().normalize_or(Vec2::X);
+    let class = lightest(faction);
+    for i in 0..left {
+        let at = here_pos + ahead * 7_000.0 + ahead.perp() * (i as f32 - (left as f32 - 1.0) / 2.0) * 1_800.0;
+        let e = crate::ai_ship::spawner::spawn_ai_ship_class(faction, class, at, &mut commands, &art.0, &art.1);
+        commands.entity(e).try_insert((ErrandRaider, StarSystemMember { system_id: system }));
+    }
+    *staged_in = Some(system);
+    info!("ERRAND {left} raiders ({faction:?}, {class:?}) on the pilgrims' lane");
+}
+
+/// A faction's lightest fighting class: what a new ship can take on.
+pub fn lightest(faction: AiShipType) -> Option<&'static str> {
+    crate::ai_ship::roster::roster(faction)
+        .iter()
+        .filter(|c| c.role != crate::ai_ship::roster::ClassRole::Civilian)
+        .min_by_key(|c| crate::ai_ship::spawner::design_blocks(faction, Some(c.key)))
+        .map(|c| c.key)
+}
+
 /// The wreck of the CSS Meridian, the Halyard's sister.
 #[derive(Component)]
 pub struct Meridian;
@@ -211,27 +312,8 @@ fn run_beats(
 
     // Something to place first: if there's nowhere fit to put it, wait.
     if beat.spawn.as_deref() == Some("meridian") {
-        let (stations, ports) = (&places.0, &places.1);
-        let mut rng = rand::thread_rng();
-        let angle = rand::Rng::gen_range(&mut rng, 0.0..std::f32::consts::TAU);
-        let spot = here + Vec2::from_angle(angle) * rand::Rng::gen_range(&mut rng, MERIDIAN_OUT);
-        let crowded = stations.sites.iter().any(|s| s.pos.distance(spot) < STATION_KEEP_CLEAR)
-            || ports.post.is_some_and(|(_, at, extent)| at.distance(spot) < STATION_KEEP_CLEAR + extent);
-        if crowded {
-            return;
-        }
-        // She is built as you are: the same yard, the same year.
-        let Some(hulk) = crate::ai_ship::spawner::spawn_mirror_ship(MERIDIAN_HULL, spot, &mut commands, &art.0, &art.1) else { return };
-        commands
-            .entity(hulk)
-            .remove::<crate::ai_ship::components::MirrorShip>()
-            .try_insert((
-                Meridian,
-                // Marked at the edge of the screen until her recorder is read.
-                super::summit::StoryBeacon("Meridian".into()),
-                super::dark_scene::FrozenHulk,
-                StarSystemMember { system_id: system },
-            ));
+        let Some(spot) = clear_spot(here, &places.0, &places.1) else { return };
+        spawn_meridian(&mut commands, &art.0, &art.1, spot, system);
         info!("BEAT meridian: the wreck lies {:.0} u out", spot.distance(here));
     }
 
@@ -267,17 +349,33 @@ fn run_beats(
 fn read_the_recorder(
     mut commands: Commands,
     mut contacts: ResMut<Contacts>,
-    player: Query<&Transform, With<Ship>>,
-    wrecks: Query<&Transform, With<Meridian>>,
+    player: Query<(&Transform, Option<&crate::ship::collision::Collider>), With<Ship>>,
+    wrecks: Query<(&Transform, Option<&crate::ship::collision::Collider>), With<Meridian>>,
     marked: Query<Entity, (With<Meridian>, With<super::summit::StoryBeacon>)>,
     mut cards: ResMut<LogQueue>,
+    mut work: ResMut<crate::diplomacy::jobs::Jobs>,
 ) {
-    if wrecks.is_empty() || contacts.story.beats_fired.iter().any(|b| b == RECORDER_READ) {
+    if wrecks.is_empty() {
         return;
     }
-    let Ok(you) = player.single() else { return };
+    let read_before = contacts.story.beats_fired.iter().any(|b| b == RECORDER_READ);
+    let job_open = work.active().any(|j| matches!(j.kind, crate::diplomacy::jobs::JobKind::Recover { found: false, .. }));
+    if read_before && !job_open {
+        return;
+    }
+    let Ok((you, your_hull)) = player.single() else { return };
     let here = you.translation.truncate();
-    if !wrecks.iter().any(|w| w.translation.truncate().distance(here) < RECORDER_RANGE) {
+    let reach = |c: Option<&crate::ship::collision::Collider>| c.map_or(0.0, |c| c.bound_radius);
+    if !wrecks.iter().any(|(w, hull)| w.translation.truncate().distance(here) < RECORDER_RANGE + reach(your_hull) + reach(hull)) {
+        return;
+    }
+    // The job that sent you here is done (diplomacy::jobs::track_jobs pays).
+    for job in work.list.iter_mut().filter(|j| j.status == crate::diplomacy::jobs::JobStatus::Active) {
+        if let crate::diplomacy::jobs::JobKind::Recover { found, .. } = &mut job.kind {
+            *found = true;
+        }
+    }
+    if read_before {
         return;
     }
     let r = &data().meridian;
@@ -294,7 +392,10 @@ pub struct BeatsPlugin;
 
 impl Plugin for BeatsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (count_flight, run_beats, read_the_recorder).chain().run_if(in_state(GameState::Exploring)));
+        app.add_systems(
+            Update,
+            (count_flight, run_beats, place_the_meridian, stage_errand_raiders, read_the_recorder).chain().run_if(in_state(GameState::Exploring)),
+        );
     }
 }
 
@@ -405,6 +506,49 @@ mod beat_tests {
         story.flight += d.max_gap;
         let next = due(&d.beats, d.max_gap, &back.summit, &story, true).map(|b| b.id.clone());
         assert!(next.is_some() && next != Some(first), "{next:?}");
+    }
+
+    /// The raiders of the Abbess's second job are the lightest fighting
+    /// class their faction has: something a new ship can win against.
+    #[test]
+    fn the_errand_raiders_are_light() {
+        let f = crate::diplomacy::jobs::ERRAND_RAIDERS;
+        let light = lightest(f).expect("no fighting class at all");
+        let blocks = crate::ai_ship::spawner::design_blocks(f, Some(light));
+        for c in crate::ai_ship::roster::roster(f).iter().filter(|c| c.role != crate::ai_ship::roster::ClassRole::Civilian) {
+            assert!(blocks <= crate::ai_ship::spawner::design_blocks(f, Some(c.key)), "{light} is heavier than {}", c.key);
+        }
+    }
+
+    /// Coming alongside the Meridian finishes the Abbess's third job, and the
+    /// recorder's card shows once.
+    #[test]
+    fn reading_the_recorder_finishes_the_job() {
+        use crate::diplomacy::jobs::{Job, JobKind, JobStatus, Jobs};
+        let mut app = App::new();
+        let mut work = Jobs::default();
+        work.push(Job {
+            id: 0,
+            giver: crate::narrative::summit::ABBESS.into(),
+            faction: AiShipType::TheSilence,
+            kind: JobKind::Recover { system: 3, found: false },
+            title: "t".into(),
+            brief: "b".into(),
+            reward: 800,
+            status: JobStatus::Active,
+            story: None,
+        });
+        app.insert_resource(work).init_resource::<Contacts>().init_resource::<LogQueue>().add_systems(Update, read_the_recorder);
+        app.world_mut().spawn((Ship, Transform::default()));
+        let wreck = app.world_mut().spawn((Meridian, Transform::from_xyz(RECORDER_RANGE * 3.0, 0.0, 0.0))).id();
+        app.update();
+        assert!(matches!(app.world().resource::<Jobs>().list[0].kind, JobKind::Recover { found: false, .. }), "read from too far off");
+        app.world_mut().get_mut::<Transform>(wreck).unwrap().translation.x = RECORDER_RANGE * 0.5;
+        app.update();
+        assert!(matches!(app.world().resource::<Jobs>().list[0].kind, JobKind::Recover { found: true, .. }));
+        assert_eq!(app.world().resource::<LogQueue>().pending.len(), 1);
+        app.update();
+        assert_eq!(app.world().resource::<LogQueue>().pending.len(), 1, "the card came twice");
     }
 
     /// A card up, training running, or guns on you in range, and no beat

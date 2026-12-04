@@ -204,7 +204,14 @@ fn set_course(
             info!("COURSE to {to}: {} jumps, {need:.0} fuel ({:.0} aboard)", hops.len(), fuel.current_fuel);
             let jumps = if hops.len() == 1 { "1 jump".to_string() } else { format!("{} jumps", hops.len()) };
             let mut message = format!("Course set to {to}: {jumps}. [G] for the first.");
-            if need > fuel.current_fuel {
+            let first = fuel_for(&galaxy, streaming.current_galaxy_pos, &hops[..1]);
+            if first > fuel.current_fuel {
+                // "On the way" is no help when the first jump is the problem.
+                message.push_str(&format!(
+                    " The first jump takes {first:.0} fuel and you have {:.0}: dock here first [F], a berth tops the tank up.",
+                    fuel.current_fuel
+                ));
+            } else if need > fuel.current_fuel {
                 message.push_str(&format!(" It takes {need:.0} fuel and you have {:.0}: refuel on the way.", fuel.current_fuel));
             }
             say(&mut notes, message, NotificationType::Success);

@@ -6,19 +6,19 @@
   "gist": "The Silence can hear you. Go to them."
  },
  "commission": "Before the Cascade there was a summit. Every power that mattered sent someone. The record of that meeting was cut into pieces, and every faction took one home. Bring me the pieces. The first is for sale: the Merchant Princes sell everything. Ask for Broker Anselm Quay at {capital}.",
- "errands_note": "The Abbess's first jobs, after she asks for the pieces: ordinary work, paid 600 / 700 / 800, so the Princes' price is earned on her errands and not on strangers'. {system} is where the work is, {cargo} what is carried, {fleet} who is to be destroyed, {n} how many hulls, {price} the Princes' price. The first is offered at her desk; the next two come over the comm as each is finished.",
+ "errands_note": "The Abbess's first jobs, after she asks for the pieces: paid 600 / 700 / 800, so the Princes' price is earned on her errands. 1: carry cargo to another of her houses. 2: raiders on the pilgrims' lane, met when you arrive ({n} is how many). 3: find the wreck of the Meridian and read her recorder. {system} is where the work is, {cargo} what is carried, {price} the Princes' price. The first is offered at her desk; the next two come over the comm as each is finished. If the galaxy has no fitting place for one, errand_fallback is used.",
  "errands": [
   {
    "title": "For the Abbess: carry the crystal",
    "brief": "The Princes will want {price} credits for their piece, and I do not send a ship out poor. Carry {cargo}, sealed, to our house at {system}. Dock there and it is done."
   },
   {
-   "title": "For the Abbess: quiet {system}",
-   "brief": "{fleet} is loud in {system}: {n} hulls. Destroy every one of them. We do not ask this often."
+   "title": "For the Abbess: clear the pilgrims' lane at {system}",
+   "brief": "Raiders are stopping our pilgrims at {system}: {n} light ships. Go there; they will come to you. Destroy them. We do not ask this often."
   },
   {
-   "title": "For the Abbess: listen at {system}",
-   "brief": "Sit a minute in {system}, on the road to the Princes, with your receivers open. Tell me what you hear there."
+   "title": "For the Abbess: the Meridian, at {system}",
+   "brief": "A ship from your own yard went quiet at {system}: the Meridian. Her wreck is there. Come alongside it and bring me what her recorder says."
   }
  ],
  "errand_fallback": {
