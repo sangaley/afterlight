@@ -285,6 +285,18 @@ pub fn offer_for(def: &ContactDef, relationship: f32, world: &World, rng: &mut i
     let name_of = |id: u32| world.galaxy.systems.iter().find(|s| s.id == id).map_or("somewhere".to_string(), |s| s.name.clone());
     let mut near = vec![world.here];
     near.extend(crate::celestial::galaxy::nearest_neighbors(world.galaxy, world.here, 3));
+    // Deep in your own space the nearest trouble is further off: the
+    // nearest system an enemy holds is in reach too. (With each side's
+    // ground in one piece, a capital's three neighbours are its own.)
+    if let Some(at) = world.galaxy.systems.iter().find(|s| s.id == world.here).map(|s| s.galaxy_pos) {
+        let front = world
+            .galaxy
+            .systems
+            .iter()
+            .filter(|s| s.faction.is_some_and(|f| factions_hostile(def.faction, f)) && !near.contains(&s.id))
+            .min_by(|a, b| a.galaxy_pos.distance(at).total_cmp(&b.galaxy_pos.distance(at)));
+        near.extend(front.map(|s| s.id));
+    }
     let alive = |fleet: u32| world.sim.ships.iter().filter(|s| s.fleet == fleet && s.behavior != SimBehavior::Dead).collect::<Vec<_>>();
     let blocks = |fleet: u32| -> u32 {
         alive(fleet).iter().map(|s| crate::ai_ship::spawner::design_blocks(s.faction, s.class) as u32).sum()
@@ -1084,6 +1096,9 @@ mod tests {
         crate::ai_ship::simulation::ensure_system_population(&mut sim, &galaxy, here);
         for n in crate::celestial::galaxy::nearest_neighbors(&galaxy, here, 3) {
             crate::ai_ship::simulation::ensure_system_population(&mut sim, &galaxy, n);
+        }
+        for s in galaxy.systems.iter().filter(|s| s.faction.is_some()) {
+            crate::ai_ship::simulation::ensure_system_population(&mut sim, &galaxy, s.id);
         }
         (sim, galaxy, here)
     }

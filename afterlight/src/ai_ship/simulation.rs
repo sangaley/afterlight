@@ -3107,8 +3107,10 @@ mod wreck_bookkeeping_tests {
             .sum();
         assert!(fleets.len() == 1 || blocks <= MAX_LIVE_AI_BLOCKS, "{blocks} blocks live over {} fleets", fleets.len());
 
-        // And the player leaves: every fleet goes back whole.
-        app.world_mut().entity_mut(player).insert(Transform::from_xyz(centre.x + 200_000.0, centre.y, 0.0));
+        // And the player leaves: every fleet goes back whole. Out of the
+        // system altogether -- 200 km off could be beside another of its
+        // holdings, whose fleet came on screen there instead.
+        app.world_mut().entity_mut(player).insert(Transform::from_xyz(centre.x + 2_000_000.0, centre.y, 0.0));
         app.update();
         app.update();
         assert_eq!(members.iter(app.world()).count(), 0);

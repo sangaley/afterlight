@@ -11,6 +11,7 @@ pub mod poi;
 pub mod galaxy;
 pub mod territory;
 pub mod capital_worlds;
+pub mod open_space;
 
 use bevy::prelude::*;
 use crate::states::GameState;
@@ -100,7 +101,10 @@ impl Plugin for CelestialPlugin {
                 poi::loot_derelict_system,
                 poi::loot_prompt_system,
                 galaxy::passive_proximity_discovery_system,
+                open_space::place_drifters.after(warp::execute_warp_jump),
+                open_space::spot_drifters.after(open_space::place_drifters),
             ).run_if(in_state(GameState::Exploring)))
+            .init_resource::<open_space::OpenSpace>()
             // Spawn initial star system on entering Exploring — chained so
             // the galaxy layout always exists before Haven tries to read
             // its assigned StarSystemDef from it.

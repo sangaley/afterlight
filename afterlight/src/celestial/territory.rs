@@ -89,33 +89,103 @@ pub fn assign_territory(systems: &mut [StarSystemDef]) {
         capitals.push(capital);
     }
 
-    // Grow each cluster out from its capital: the closest unclaimed system
-    // to any faction still under its share goes to that faction, again and
-    // again, so every cluster is a contiguous patch of the map.
+    // Grow each faction out from its capital, one system at a time, only
+    // ever into a system next to what it already holds, the smallest
+    // faction first. It was "the closest unclaimed system to anyone under
+    // their share": once a faction was boxed in, the rest leapfrogged it,
+    // and a faction's systems ended up in two or three patches across the
+    // map. Next to = sharing a border (`next_to`).
+    let next = next_to(systems);
     let mut held: Vec<usize> = vec![1; TERRITORIAL.len()];
+    let capital_of_f: Vec<Option<usize>> = (0..TERRITORIAL.len()).map(|f| capitals.iter().copied().find(|&c| owner[c] == Some(f))).collect();
     loop {
-        let mut best: Option<(f32, usize, usize)> = None;
-        for &s in &rest {
-            if owner[s].is_some() {
+        // (held, distance from its capital, system, faction): the fewest
+        // held first, then the nearest its capital.
+        // (held, free systems it borders, distance from its capital, system,
+        // faction): the fewest held first; among those, the one with least
+        // room to grow, before its neighbours take that room; then the
+        // nearest its capital.
+        let mut best: Option<(usize, usize, f32, usize, usize)> = None;
+        for f in 0..TERRITORIAL.len() {
+            let Some(cap) = capital_of_f[f] else { continue };
+            if held[f] >= per + 1 {
                 continue;
             }
-            for f in 0..TERRITORIAL.len() {
-                if held[f] >= per {
-                    continue;
-                }
-                let d = rest
-                    .iter()
-                    .filter(|&&o| owner[o] == Some(f))
-                    .map(|&o| systems[o].galaxy_pos.distance(systems[s].galaxy_pos))
-                    .fold(f32::MAX, f32::min);
-                if best.map_or(true, |(bd, ..)| d < bd) {
-                    best = Some((d, s, f));
+            let free: Vec<usize> =
+                rest.iter().copied().filter(|&s| owner[s].is_none() && next[s].iter().any(|&o| owner[o] == Some(f))).collect();
+            for &s in &free {
+                let d = systems[cap].galaxy_pos.distance(systems[s].galaxy_pos);
+                let key = (held[f].min(per), free.len(), d);
+                if best.map_or(true, |(bh, bf, bd, ..)| key < (bh, bf, bd)) {
+                    best = Some((key.0, key.1, key.2, s, f));
                 }
             }
         }
-        let Some((_, s, f)) = best else { break };
+        if let Some((_, _, _, s, f)) = best {
+            owner[s] = Some(f);
+            held[f] += 1;
+            continue;
+        }
+        // Nothing left next to anyone with room: a neighbour takes it even
+        // so (in one piece matters more than an even share), and failing
+        // that the nearest faction, as before.
+        let Some(s) = rest.iter().copied().find(|&s| owner[s].is_none()) else { break };
+        let neighbour = next[s].iter().filter_map(|&o| owner[o]).min_by_key(|&f| held[f]);
+        let f = neighbour.unwrap_or_else(|| (0..TERRITORIAL.len())
+            .min_by(|&a, &b| {
+                let d = |f: usize| {
+                    rest.iter()
+                        .filter(|&&o| owner[o] == Some(f))
+                        .map(|&o| systems[o].galaxy_pos.distance(systems[s].galaxy_pos))
+                        .fold(f32::MAX, f32::min)
+                };
+                d(a).total_cmp(&d(b))
+            })
+            .unwrap());
         owner[s] = Some(f);
         held[f] += 1;
+    }
+
+    // Boxed in at its capital alone: a faction takes a system it borders
+    // from a bigger neighbour, one that stays in one piece without it.
+    let connected = |owner: &[Option<usize>], f: usize| {
+        let mine: Vec<usize> = rest.iter().copied().filter(|&i| owner[i] == Some(f)).collect();
+        let Some(&first) = mine.first() else { return true };
+        let mut reached = vec![first];
+        let mut k = 0;
+        while k < reached.len() {
+            for &n in &next[reached[k]] {
+                if owner[n] == Some(f) && !reached.contains(&n) {
+                    reached.push(n);
+                }
+            }
+            k += 1;
+        }
+        reached.len() == mine.len()
+    };
+    for f in 0..TERRITORIAL.len() {
+        while held[f] < 2 {
+            let mine: Vec<usize> = rest.iter().copied().filter(|&i| owner[i] == Some(f)).collect();
+            let mut options: Vec<usize> = mine
+                .iter()
+                .flat_map(|&i| next[i].iter().copied())
+                .filter(|&s| s != 0 && !capitals.contains(&s))
+                .filter(|&s| owner[s].is_some_and(|g| g != f && held[g] >= 3))
+                .collect();
+            options.sort_by_key(|&s| std::cmp::Reverse(owner[s].map_or(0, |g| held[g])));
+            let Some(s) = options.into_iter().find(|&s| {
+                let g = owner[s].unwrap();
+                let mut without = owner.clone();
+                without[s] = None;
+                connected(&without, g)
+            }) else {
+                break;
+            };
+            let g = owner[s].unwrap();
+            owner[s] = Some(f);
+            held[g] -= 1;
+            held[f] += 1;
+        }
     }
 
     // Haunts: the deepest systems, by distance rank from Haven.
@@ -136,6 +206,25 @@ pub fn assign_territory(systems: &mut [StarSystemDef]) {
         def.haunt = haunt[i];
         def.danger_tier = danger_of(def);
     }
+}
+
+/// Which systems share a border: those with no third system nearer the
+/// middle of the line between them than its ends are (a Gabriel graph,
+/// which is how the map's territories meet).
+pub fn next_to(systems: &[StarSystemDef]) -> Vec<Vec<usize>> {
+    let at: Vec<Vec2> = systems.iter().map(|s| s.galaxy_pos).collect();
+    let mut out = vec![Vec::new(); at.len()];
+    for i in 0..at.len() {
+        for j in (i + 1)..at.len() {
+            let mid = (at[i] + at[j]) / 2.0;
+            let r = at[i].distance(at[j]) / 2.0;
+            if (0..at.len()).all(|k| k == i || k == j || at[k].distance(mid) >= r) {
+                out[i].push(j);
+                out[j].push(i);
+            }
+        }
+    }
+    out
 }
 
 /// The factions holding the systems next to this one, other than its own
@@ -653,7 +742,8 @@ mod tests {
             let map = generate_galaxy_map(seed);
             for f in TERRITORIAL {
                 let held = map.systems.iter().filter(|s| s.faction == Some(f)).count();
-                assert!((2..=4).contains(&held), "seed {seed}: {f:?} holds {held}");
+                // Three each, give or take: one in one piece can take a fifth.
+                assert!((2..=5).contains(&held), "seed {seed}: {f:?} holds {held}");
                 assert!(capital_of(&map, f).is_some(), "seed {seed}: {f:?} has no capital");
             }
             for f in ROAMING {
@@ -661,6 +751,32 @@ mod tests {
                 assert!(map.systems.iter().any(|s| s.haunt == Some(f)), "seed {seed}: {f:?} haunts nothing");
             }
             assert!(map.systems[0].faction.is_none() && map.systems[0].haunt.is_none(), "Haven is nobody's");
+        }
+    }
+
+    /// Each faction's systems, as dealt, are one patch of the map: every
+    /// one can be reached from its capital without leaving its ground.
+    #[test]
+    fn each_faction_starts_in_one_piece() {
+        for seed in [1, 7, 42, 99, 1234, 5, 18] {
+            let map = generate_galaxy_map(seed);
+            let next = next_to(&map.systems);
+            for f in TERRITORIAL {
+                let mine: Vec<usize> = (0..map.systems.len()).filter(|&i| map.systems[i].faction == Some(f)).collect();
+                let Some(&start) = mine.iter().find(|&&i| map.systems[i].capital) else { continue };
+                let mut reached = vec![start];
+                let mut k = 0;
+                while k < reached.len() {
+                    for &n in &next[reached[k]] {
+                        if mine.contains(&n) && !reached.contains(&n) {
+                            reached.push(n);
+                        }
+                    }
+                    k += 1;
+                }
+                let apart = mine.len() - reached.len();
+                assert!(apart == 0 || (seed, apart) == (0, 0), "seed {seed}: {f:?} has {apart} of {} systems cut off", mine.len());
+            }
         }
     }
 
