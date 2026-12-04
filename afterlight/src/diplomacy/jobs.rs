@@ -717,6 +717,12 @@ pub fn errand_offer(n: u8, world: &World, rng: &mut impl Rng) -> Job {
                 .fleets
                 .iter()
                 .filter(|f| near.contains(&f.system_id) && lit(f.system_id) && f.mission == Mission::None)
+                // On the Silence's own ground, or no one's: not a patrol at
+                // home in a system that shoots strangers on sight. A story
+                // bot sent to "quiet" one at home in the Collective's space
+                // met the patrol, the system's guard and a hunter wing, and
+                // a new ship doesn't come back from that.
+                .filter(|f| world.galaxy.systems.iter().find(|s| s.id == f.system_id).is_some_and(|s| s.faction.is_none_or(|o| o == AiShipType::TheSilence)))
                 .filter(|f| matches!(f.kind, FleetKind::Patrol | FleetKind::Raiders))
                 .filter(|f| factions_hostile(AiShipType::TheSilence, f.faction) && !alive(f.id).is_empty())
                 .filter(|f| !crate::celestial::territory::ROAMING.contains(&f.faction))

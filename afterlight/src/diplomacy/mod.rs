@@ -387,7 +387,7 @@ impl Plugin for DiplomacyPlugin {
             .add_systems(Update, dock_tabs::sweep_tab_contents)
             .add_systems(
                 Update,
-                (dock_tabs::dock_tab_keys, dock_tabs::military_keys, dock_tabs::refresh_standing_chip, dock_tabs::refresh_dock_tabs, jobs::deliver_cargo, dock_tabs::refresh_dock_hold)
+                (dock_tabs::open_on_the_story, dock_tabs::dock_tab_keys, dock_tabs::military_keys, dock_tabs::refresh_standing_chip, dock_tabs::refresh_dock_tabs, jobs::deliver_cargo, dock_tabs::refresh_dock_hold)
                     .chain()
                     // A station berth too (Haven): its services window has a
                     // bar and a comm relay. These all return at once while
