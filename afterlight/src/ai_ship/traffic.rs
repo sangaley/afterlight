@@ -164,12 +164,13 @@ const BERTH_CORRIDOR: f32 = 1_500.0;
 const LANE_CLEAR: f32 = 2_500.0;
 
 impl Stop {
-    /// How far its hull reaches from its middle toward `dir`.
-    fn reach(&self, dir: Vec2) -> f32 {
+    /// How far its hull reaches from its middle toward `dir`, in a strip
+    /// wide enough for a convoy reaching `spread` from its leader.
+    fn reach(&self, dir: Vec2, spread: f32) -> f32 {
         if self.shape.is_empty() {
             self.radius
         } else {
-            crate::ship::collision::hull_reach(&self.shape, dir, BERTH_CORRIDOR).unwrap_or(self.radius)
+            crate::ship::collision::hull_reach(&self.shape, dir, BERTH_CORRIDOR + spread).unwrap_or(self.radius)
         }
     }
 
@@ -181,17 +182,25 @@ impl Stop {
     /// as far. From the west, north or south the berth lay among them, where
     /// steering round the station pushed the ship sideways for good.
     pub fn berth(&self, from: Vec2) -> Vec2 {
+        self.berth_wide(from, 0.0)
+    }
+
+    /// The berth for a convoy reaching `spread` from its leader (its widest
+    /// hull's slot and size, `convoy_spread`): that much further out, so its
+    /// flanks stop off the hull too. A berth for the leader alone put a big
+    /// hauler on the wing of a wedge across the middle of a starport.
+    pub fn berth_wide(&self, from: Vec2, spread: f32) -> Vec2 {
         let dir = (from - self.pos).normalize_or(Vec2::NEG_X);
-        let first = self.berth_on(dir);
-        if self.is_open(first) {
+        let first = self.berth_on(dir, spread);
+        if self.is_open(first, spread) {
             return first;
         }
         // The planet is that way: the nearest bearing either side that isn't.
         for step in 1..=9 {
             for sign in [1.0, -1.0] {
                 let turned = Vec2::from_angle(sign * step as f32 * 20.0_f32.to_radians()).rotate(dir);
-                let at = self.berth_on(turned);
-                if self.is_open(at) {
+                let at = self.berth_on(turned, spread);
+                if self.is_open(at, spread) {
                     return at;
                 }
             }
@@ -208,6 +217,11 @@ impl Stop {
     /// forth as a trader came up the edge of an arm. A berth that is still a
     /// good one, still on its side of the station, is kept.
     pub fn keeps(&self, berth: Vec2, from: Vec2) -> bool {
+        self.keeps_wide(berth, from, 0.0)
+    }
+
+    /// `keeps` for a convoy reaching `spread` from its leader.
+    pub fn keeps_wide(&self, berth: Vec2, from: Vec2, spread: f32) -> bool {
         let off = berth - self.pos;
         let dist = off.length();
         // Something that moves takes its berths with it.
@@ -215,22 +229,23 @@ impl Stop {
             return false;
         }
         let near_side = off.dot(from - self.pos) > 0.0;
-        let in_reach = dist <= self.radius + 2.0 * BERTH_MARGIN;
-        let off_the_hull = self.shape.iter().all(|(c, r)| off.distance(*c) >= r + BERTH_CORRIDOR)
-            && (!self.shape.is_empty() || dist >= self.radius + BERTH_MARGIN - 1.0);
+        let in_reach = dist <= self.radius + 2.0 * BERTH_MARGIN + spread;
+        let off_the_hull = self.shape.iter().all(|(c, r)| off.distance(*c) >= r + BERTH_CORRIDOR + spread)
+            && (!self.shape.is_empty() || dist >= self.radius + BERTH_MARGIN + spread - 1.0);
         let keep = crate::world::raft::LANE_HALF_WIDTH + LANE_CLEAR;
         let out_of_the_lane = !self.lane || off.x <= 0.0 || off.y.abs() >= keep - 1.0;
-        near_side && in_reach && off_the_hull && out_of_the_lane && self.is_open(berth)
+        near_side && in_reach && off_the_hull && out_of_the_lane && self.is_open(berth, spread)
     }
 
-    /// Whether a berth at `at` is clear of every star and planet nearby.
-    fn is_open(&self, at: Vec2) -> bool {
-        self.avoid.iter().all(|(c, r)| at.distance(*c) >= r + BERTH_MARGIN)
+    /// Whether a berth at `at` is clear of every star and planet nearby, by
+    /// as much as the convoy spreads.
+    fn is_open(&self, at: Vec2, spread: f32) -> bool {
+        self.avoid.iter().all(|(c, r)| at.distance(*c) >= r + BERTH_MARGIN + spread)
     }
 
     /// The berth on the bearing `dir` from its middle.
-    fn berth_on(&self, dir: Vec2) -> Vec2 {
-        let off = dir * (self.reach(dir) + BERTH_MARGIN);
+    fn berth_on(&self, dir: Vec2, spread: f32) -> Vec2 {
+        let off = dir * (self.reach(dir, spread) + BERTH_MARGIN + spread);
         let keep = crate::world::raft::LANE_HALF_WIDTH + LANE_CLEAR;
         if !self.lane || off.x <= 0.0 || off.y.abs() >= keep {
             return self.pos + off;
@@ -240,8 +255,16 @@ impl Stop {
         let side = if off.y < 0.0 { -1.0 } else { 1.0 };
         let aside = Vec2::new(off.x, side * keep);
         let dir = aside.normalize();
-        self.pos + dir * (self.reach(dir) + BERTH_MARGIN).max(aside.length())
+        self.pos + dir * (self.reach(dir, spread) + BERTH_MARGIN + spread).max(aside.length())
     }
+}
+
+/// How far a convoy reaches from its leader: its widest member's formation
+/// slot plus that hull's own size (the leader's own hull, for a ship alone).
+pub fn convoy_spread<'a>(ships: impl Iterator<Item = &'a SimulatedShip>) -> f32 {
+    ships
+        .map(|s| s.slot.length() + super::spawner::design_extent(s.faction, s.class))
+        .fold(0.0, f32::max)
 }
 
 /// `at`, moved off this system's star and out of every planet's path, with
@@ -412,6 +435,14 @@ pub fn run_traffic(
         }
     }
 
+    // How far each convoy reaches from its leader, for where it stops.
+    let mut spreads: std::collections::HashMap<u32, f32> = Default::default();
+    for s in sim.ships.iter().filter(|s| s.fleet != 0) {
+        let reach = s.slot.length() + super::spawner::design_extent(s.faction, s.class);
+        let e = spreads.entry(s.fleet).or_insert(0.0);
+        *e = e.max(reach);
+    }
+    let spread_of = |id: u32| spreads.get(&id).copied().unwrap_or(0.0);
     let mut jumps: Vec<(u32, u32, Vec2)> = Vec::new();
     let mut jumping_out: Vec<u32> = Vec::new();
     // Ports: who is in each, and which fleets have ships in a berth.
@@ -449,8 +480,8 @@ pub fn run_traffic(
         // Stations ride their planets: keep aiming at where it is now.
         if here && run.dwell <= 0.0 && run.leaving.is_none() {
             if let Some(stop) = stops.iter().find(|s| s.name == run.bound_for) {
-                if !stop.keeps(fleet.destination, position) {
-                    fleet.destination = stop.berth(position);
+                if !stop.keeps_wide(fleet.destination, position, spread_of(fleet.id)) {
+                    fleet.destination = stop.berth_wide(position, spread_of(fleet.id));
                 }
             }
         }
@@ -473,7 +504,7 @@ pub fn run_traffic(
             // its planet go 150 u/s, and a trader left where it stopped was
             // a few km behind in a minute, or under the planet.
             if let Some(stop) = stops.iter().find(|s| here && s.name == run.last_stop && s.vel.length() > 1.0) {
-                fleet.destination = stop.berth(position);
+                fleet.destination = stop.berth_wide(position, spread_of(fleet.id));
                 if !is_live {
                     fleet.position = fleet.destination;
                 }
@@ -596,7 +627,7 @@ pub fn run_traffic(
                     }
                 };
                 run.bound_for = stop.name.clone();
-                fleet.destination = stop.berth(position);
+                fleet.destination = stop.berth_wide(position, spread_of(fleet.id));
             } else {
                 // A neighbouring system's stations aren't there to fly to.
                 run.bound_for = from.name.clone();
@@ -748,7 +779,7 @@ pub fn run_traffic(
                 bound_for: stop.as_ref().map_or_else(String::new, |s| s.name.clone()),
                 ..default()
             });
-            new_fleet.destination = stop.as_ref().map_or(at, |s| s.berth(at));
+            new_fleet.destination = stop.as_ref().map_or(at, |s| s.berth_wide(at, convoy_spread(members.iter())));
             sim.add_fleet(new_fleet, members);
         }
     }
@@ -791,6 +822,43 @@ mod tests {
 
     /// A hub with four arms of different lengths, the east one shortest
     /// (as a Raft's is: its `radius`), and a lane to dock along.
+    /// A whole convoy stops off the hull, not just its leader: the big
+    /// haulers out on the wedge's wings too, whichever way it faces.
+    #[test]
+    fn every_ship_of_a_convoy_stops_off_the_hull() {
+        let s = raft();
+        // A leader and four big haulers in its wedge.
+        let extents = [1_500.0, 4_500.0, 4_500.0, 3_000.0, 3_000.0];
+        let slots = fleet::formation(&extents);
+        let ships: Vec<SimulatedShip> = slots
+            .iter()
+            .map(|slot| {
+                let mut ship = SimulatedShip::patrolling(0, AiShipType::FreeHaulersCompact, Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
+                ship.slot = *slot;
+                ship
+            })
+            .collect();
+        // What the spread counts, with the extents this test stands in for.
+        let spread = slots.iter().zip(extents).map(|(slot, e)| slot.length() + e).fold(0.0, f32::max);
+        for i in 0..64 {
+            let from = s.pos + Vec2::from_angle(std::f32::consts::TAU * i as f32 / 64.0) * 120_000.0;
+            let berth = s.berth_wide(from, spread);
+            assert!(s.keeps_wide(berth, from, spread), "bearing {i}: its own berth isn't one it keeps");
+            for heading in 0..8 {
+                let turn = Vec2::from_angle(std::f32::consts::TAU * heading as f32 / 8.0);
+                for (slot, ext) in slots.iter().zip(extents) {
+                    let at = berth + turn.rotate(*slot);
+                    for (c, r) in &s.shape {
+                        let gap = at.distance(s.pos + *c) - r - ext;
+                        assert!(gap > 0.0, "bearing {i}, heading {heading}: a hull {ext:.0} wide is {:.0} u into the station", -gap);
+                    }
+                }
+            }
+        }
+        // The real count reads each hull's size off its design.
+        assert!(convoy_spread(ships.iter()) > 0.0);
+    }
+
     fn raft() -> Stop {
         let mut shape = vec![(Vec2::ZERO, 2_000.0)];
         for (dir, tip) in [(Vec2::X, 10_000.0), (Vec2::Y, 15_000.0), (Vec2::NEG_X, 17_000.0), (Vec2::NEG_Y, 19_000.0)] {
