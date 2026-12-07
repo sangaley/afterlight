@@ -29,7 +29,7 @@
 
 use bevy::prelude::*;
 
-use super::home_base::{berth_position, SystemStations};
+use super::home_base::SystemStations;
 use crate::components::{Ship, ShipPhysics, Velocity};
 use crate::states::GameState;
 
@@ -187,12 +187,19 @@ pub struct Run {
     /// Where the walkway meets the station, and the ship's near side.
     pub tip: Vec2,
     pub ship_edge: f32,
+    /// Out from the berth (world::berths): the gate is out along it, and
+    /// the ship comes in and leaves along it.
+    pub lane: Vec2,
+    /// The lane lights, this far either side.
+    pub lane_half: f32,
+    /// How far the ship reaches, for the way round the station.
+    pub ship_radius: f32,
     pub short: bool,
     /// How far the walkway is out, 0-1; the main engines' throttle shown.
     pub walk: f32,
     pub throttle: f32,
     /// A traffic note to put up, taken by the system.
-    pub note: Option<(&'static str, &'static str)>,
+    pub note: Option<(String, &'static str)>,
 }
 
 /// What a step of the sequence came to.
@@ -206,7 +213,8 @@ pub enum Step {
 }
 
 impl Run {
-    fn new(station: usize, leg: Leg, at: Vec2, angle: f32, berth: Vec2, station_pos: Vec2, extent: f32, tip: Vec2, ship_edge: f32, short: bool) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(station: usize, leg: Leg, at: Vec2, angle: f32, station_pos: Vec2, extent: f32, b: &super::berths::Berth, ship_radius: f32, short: bool) -> Self {
         Self {
             station,
             anchor: None,
@@ -221,15 +229,18 @@ impl Run {
             omega: 0.0,
             speed: 0.0,
             started: false,
-            berth,
+            berth: station_pos + b.park,
             station_pos,
             extent,
             path: vec![at],
             lut: Vec::new(),
             s: 0.0,
             held: 0.0,
-            tip,
-            ship_edge,
+            tip: station_pos + b.tip,
+            ship_edge: b.ship_edge,
+            lane: b.lane,
+            lane_half: b.lane_half,
+            ship_radius,
             short,
             walk: 0.0,
             throttle: 0.0,
@@ -238,7 +249,7 @@ impl Run {
     }
 
     pub fn gate(&self) -> Vec2 {
-        self.berth + Vec2::X * GATE
+        self.berth + self.lane * GATE
     }
 
     pub fn docking_in(&self) -> bool {
@@ -270,14 +281,14 @@ impl Run {
                     if self.pos.distance(self.gate()) < 600.0 {
                         self.pos = self.gate();
                         self.to(Leg::Hold);
-                        self.note = Some(("holding at the gate  -  turning about", "hands off  -  F skips"));
+                        self.note = Some(("holding at the gate  -  turning about".into(), "hands off  -  F skips"));
                     } else {
-                        self.path = transit_path(self.pos, self.gate(), self.station_pos, self.extent, self.ship_edge / 0.8);
+                        self.path = transit_path(self.pos, self.gate(), self.lane, self.station_pos, self.extent, self.ship_radius);
                         self.lut = path_lengths(&self.path);
                         self.s = 0.0;
                         self.speed = 0.0;
                         self.to(Leg::Transit);
-                        self.note = Some(("cleared to the gate", "hands off  -  F skips"));
+                        self.note = Some(("cleared to the gate".into(), "hands off  -  F skips"));
                     }
                 }
             }
@@ -303,7 +314,7 @@ impl Run {
                     self.pos = self.gate();
                     self.speed = 0.0;
                     self.to(Leg::Hold);
-                    self.note = Some(("holding at the gate  -  turning about", "hands off  -  F skips"));
+                    self.note = Some(("holding at the gate  -  turning about".into(), "hands off  -  F skips"));
                 }
             }
             Leg::Hold => {
@@ -317,21 +328,27 @@ impl Run {
                     if self.held >= h.hold {
                         self.speed = 0.0;
                         self.to(Leg::Final);
-                        self.note = Some(("cleared to approach  -  backing in", "hands off  -  F skips"));
+                        let how = if self.lane.x > 0.5 {
+                            "backing in"
+                        } else if self.lane.x < -0.5 {
+                            "nosing in"
+                        } else {
+                            "in on thrusters"
+                        };
+                        self.note = Some((format!("cleared to approach  -  {how}"), "hands off  -  F skips"));
                     }
                 }
             }
             Leg::Final => {
-                let left = (self.pos.x - self.berth.x).max(0.0);
+                let left = (self.pos - self.berth).dot(self.lane).max(0.0);
                 let want = (left * h.final_k).clamp(h.creep, h.final_max);
                 self.speed = toward(self.speed, want, h.final_accel, dt);
-                self.pos.y = self.berth.y;
                 if left <= self.speed * dt {
                     self.pos = self.berth;
                     self.to(Leg::Contact);
-                    self.note = Some(("contact  -  soft capture", ""));
+                    self.note = Some(("contact  -  soft capture".into(), ""));
                 } else {
-                    self.pos.x -= self.speed * dt;
+                    self.pos = self.berth + self.lane * (left - self.speed * dt);
                 }
             }
             Leg::Contact => {
@@ -340,12 +357,12 @@ impl Run {
                 let w = std::f32::consts::TAU / 0.9;
                 let a = self.speed / w;
                 let give = a * (w * self.t).sin() * (-3.5 * self.t).exp();
-                self.pos = self.berth - Vec2::X * give;
+                self.pos = self.berth - self.lane * give;
                 if self.t >= h.contact {
                     self.pos = self.berth;
                     self.speed = 0.0;
                     self.to(Leg::Berth);
-                    self.note = Some(("hard dock  -  clamps on, walkway out", ""));
+                    self.note = Some(("hard dock  -  clamps on, walkway out".into(), ""));
                 }
             }
             Leg::Berth => {
@@ -353,7 +370,7 @@ impl Run {
                 self.walk = ease((self.t - h.clamps) / h.walkway);
                 let out = h.clamps + h.walkway;
                 if self.t >= out && self.t - dt < out {
-                    self.note = Some(("pressure equal  -  hatch open", ""));
+                    self.note = Some(("pressure equal  -  hatch open".into(), ""));
                 }
                 if self.t >= out + h.pressure {
                     self.walk = 1.0;
@@ -367,22 +384,25 @@ impl Run {
                     self.walk = 0.0;
                     self.speed = 0.0;
                     self.to(Leg::Leave);
-                    self.note = Some(("clamps off  -  pushing clear", ""));
+                    self.note = Some(("clamps off  -  pushing clear".into(), ""));
                 }
             }
             Leg::Leave => {
                 // A gentle push on thrusters until clear of the berth, then
                 // the main engines.
-                let out = self.pos.x - self.berth.x;
+                // Out of a berth that doesn't face east, it turns onto the
+                // lane once clear before the main engines light.
+                let out = (self.pos - self.berth).dot(self.lane);
                 let clear = out > 1_500.0;
-                let (want, acc) = if clear { (h.depart, h.depart_accel) } else { (h.push, h.push_accel) };
+                let heading = self.lane.to_angle();
+                let off = if clear { turn(&mut self.angle, &mut self.omega, heading, dt, &h) } else { wrap(heading - self.angle).abs() };
+                let burn = clear && off < 0.05;
+                let (want, acc) = if burn { (h.depart, h.depart_accel) } else { (h.push, h.push_accel) };
                 self.speed = toward(self.speed, want, acc, dt);
-                if clear {
+                if burn {
                     self.throttle = 1.0;
                 }
-                self.pos.x += self.speed * dt;
-                self.pos.y = self.berth.y;
-                self.angle = 0.0;
+                self.pos = self.berth + self.lane * (out + self.speed * dt);
                 if out >= GATE + 3_000.0 {
                     return Step::Clear;
                 }
@@ -402,6 +422,8 @@ pub struct Docking {
     pub moored_at: Option<usize>,
     /// Arrived at a faction starport: diplomacy::stations finishes docking.
     pub arrived_starport: bool,
+    /// The berth called or parked in, and the station (its Raft) it's on.
+    pub berth: Option<(Entity, super::berths::Berth)>,
 }
 
 impl Docking {
@@ -494,13 +516,16 @@ const OUTSIDE: f32 = 7_000.0;
 /// way goes round it: off on a tangent, along the circle, and away on a
 /// tangent to a point out past the gate, then in. Started inside the circle,
 /// it first backs straight out.
-pub fn transit_path(from: Vec2, gate: Vec2, station: Vec2, extent: f32, ship_radius: f32) -> Vec<Vec2> {
+pub fn transit_path(from: Vec2, gate: Vec2, lane: Vec2, station: Vec2, extent: f32, ship_radius: f32) -> Vec<Vec2> {
     let r = extent + ship_radius + ROUND_CLEAR;
     // Out past the gate on the lane, and outside the circle.
-    let mut outside = gate + Vec2::X * OUTSIDE;
-    let dy = outside.y - station.y;
-    if outside.distance(station) < r + 1_000.0 && dy.abs() < r + 1_000.0 {
-        outside.x = station.x + ((r + 1_000.0).powi(2) - dy * dy).sqrt();
+    let mut outside = gate + lane * OUTSIDE;
+    if outside.distance(station) < r + 1_000.0 {
+        // Where the lane leaves the circle: |gate + lane t - station| = R.
+        let d = gate - station;
+        let (b, c) = (d.dot(lane), d.length_squared() - (r + 1_000.0).powi(2));
+        let t = -b + (b * b - c).max(0.0).sqrt();
+        outside = gate + lane * t.max(OUTSIDE);
     }
     let mut points = vec![from];
     // Inside the circle: straight out first, the way it is from the middle.
@@ -530,7 +555,7 @@ pub fn transit_path(from: Vec2, gate: Vec2, station: Vec2, extent: f32, ship_rad
     // Away to the point out past the gate and in along the lane: a cubic
     // that leaves the way it was going and comes in heading west.
     let leave = *points.last().unwrap();
-    let going = if points.len() >= 2 { (leave - points[points.len() - 2]).normalize_or(outside - leave) } else { (outside - leave).normalize_or(Vec2::NEG_X) };
+    let going = if points.len() >= 2 { (leave - points[points.len() - 2]).normalize_or(outside - leave) } else { (outside - leave).normalize_or(-lane) };
     let reach = leave.distance(outside) * 0.5;
     let tail = [leave, leave + going * reach, outside, gate];
     for i in 1..=24 {
@@ -564,13 +589,11 @@ fn densify(points: &[Vec2], step: f32) -> Vec<Vec2> {
     out
 }
 
-/// Start docking at `station`'s berth. Returns false if it's Instant.
-#[allow(clippy::too_many_arguments)]
-/// Fly the ship in to the berth at the end of a faction starport's east arm.
-/// The starport rides its planet, so the run is flown relative to `anchor`
-/// (the starport), from where it is now (`station_pos`). `tip` is how far
-/// east of its middle the berth arm ends; `extent` how far all of it, gun
-/// platforms included, reaches. False if docking is set to Instant.
+/// Fly the ship in to `berth` at a faction starport. The starport rides its
+/// planet, so the run is flown relative to `anchor` (the starport), from
+/// where it is now (`station_pos`). `extent` is how far all of it, gun
+/// platforms included, reaches. `note` is what traffic control says first.
+/// False if docking is set to Instant.
 #[allow(clippy::too_many_arguments)]
 pub fn begin_docking_at(
     docking: &mut Docking,
@@ -578,65 +601,57 @@ pub fn begin_docking_at(
     anchor: Entity,
     name: String,
     station_pos: Vec2,
-    tip: f32,
+    berth: &super::berths::Berth,
     extent: f32,
     from: Vec2,
     from_angle: f32,
     ship_radius: f32,
+    note: String,
 ) -> bool {
     if style(settings) == 2 || docking.busy() {
         return false;
     }
-    let berth = berth_position(station_pos, tip, ship_radius);
-    let mut run = Run::new(usize::MAX, Leg::Brake, from, from_angle, berth, station_pos, extent, station_pos + Vec2::X * tip, ship_radius * 0.8, style(settings) == 1);
+    let mut run = Run::new(usize::MAX, Leg::Brake, from, from_angle, station_pos, extent, berth, ship_radius, style(settings) == 1);
     run.anchor = Some(anchor);
     run.origin = station_pos;
     run.name = name;
-    run.note = Some(("berth called  -  east arm", "hands off  -  F skips"));
+    run.note = Some((note, "hands off  -  F skips"));
     docking.run = Some(run);
     true
 }
 
-/// Whether the way in to a starport's berth is clear of the planet it sits
-/// by: the lane east from the berth, and the swing round to it from `from`.
-/// The starport sits on its planet's night side, so for part of every orbit
-/// the planet is across the lane, and the ship would be flown through it.
-pub fn starport_lane_clear(from: Vec2, station_pos: Vec2, tip: f32, extent: f32, ship_radius: f32, planets: &[(Vec2, f32)]) -> bool {
-    let berth = berth_position(station_pos, tip, ship_radius);
-    let gate = berth + Vec2::X * GATE;
-    let mut points = transit_path(from, gate, station_pos, extent, ship_radius);
-    points.extend((0..=24).map(|i| berth.lerp(gate + Vec2::X * 7_000.0, i as f32 / 24.0)));
+/// Whether the way in to `berth` at a starport is clear of the planet it
+/// sits by: its lane, and the swing round to it from `from`. The starport
+/// sits on its planet's night side, so for part of every orbit the planet is
+/// across a lane, and the ship would be flown through it.
+pub fn starport_lane_clear(from: Vec2, station_pos: Vec2, berth: &super::berths::Berth, extent: f32, ship_radius: f32, planets: &[(Vec2, f32)]) -> bool {
+    let at = station_pos + berth.park;
+    let gate = at + berth.lane * GATE;
+    let mut points = transit_path(from, gate, berth.lane, station_pos, extent, ship_radius);
+    points.extend((0..=24).map(|i| at.lerp(gate + berth.lane * 7_000.0, i as f32 / 24.0)));
     planets.iter().all(|(c, r)| points.iter().all(|p| p.distance(*c) > r + ship_radius + 1_500.0))
 }
 
+/// Start docking at `berth` of the system station `station`. False if it's
+/// Instant.
+#[allow(clippy::too_many_arguments)]
 pub fn begin_docking(
     docking: &mut Docking,
     settings: &crate::ui::menu_buttons::GameSettings,
     station: usize,
     station_pos: Vec2,
-    station_radius: f32,
+    berth: &super::berths::Berth,
     extent: f32,
     from: Vec2,
     from_angle: f32,
     ship_radius: f32,
+    note: String,
 ) -> bool {
     if style(settings) == 2 || docking.busy() {
         return false;
     }
-    let berth = berth_position(station_pos, station_radius, ship_radius);
-    let mut run = Run::new(
-        station,
-        Leg::Brake,
-        from,
-        from_angle,
-        berth,
-        station_pos,
-        extent,
-        station_pos + Vec2::X * station_radius,
-        ship_radius * 0.8,
-        style(settings) == 1,
-    );
-    run.note = Some(("berth called  -  east street", "hands off  -  F skips"));
+    let mut run = Run::new(station, Leg::Brake, from, from_angle, station_pos, extent, berth, ship_radius, style(settings) == 1);
+    run.note = Some((note, "hands off  -  F skips"));
     docking.run = Some(run);
     true
 }
@@ -688,6 +703,7 @@ pub fn run_docking(
         // The station's gone (a jump mid-sequence): drop the sequence and
         // everything it put up, so nothing is left hanging on screen.
         docking.run = None;
+        docking.berth = None;
         for (e, ..) in &lane {
             commands.entity(e).despawn();
         }
@@ -718,11 +734,11 @@ pub fn run_docking(
     if lane.is_empty() && matches!(run.leg, Leg::Brake | Leg::Transit | Leg::Hold | Leg::Final) && step == Step::Going {
         if let Some(art) = &art {
             for i in 0..8 {
-                let x = run.berth.x + GATE * (1.0 - i as f32 / 8.0) + shift.x;
                 for side in [-1.0f32, 1.0] {
+                    let at = lane_light(run, i, side) + shift;
                     commands.spawn((
                         Sprite { image: art.glow.clone(), color: Color::srgba(1.0, 0.85, 0.45, 0.0), custom_size: Some(Vec2::splat(700.0)), ..default() },
-                        Transform::from_xyz(x, run.berth.y + side * 2_200.0 + shift.y, 0.2),
+                        Transform::from_xyz(at.x, at.y, 0.2),
                         LaneLight { order: i, side },
                     ));
                 }
@@ -733,7 +749,7 @@ pub fn run_docking(
         if let Some(art) = &art {
             commands.spawn((
                 Sprite { image: art.tube.clone(), custom_size: Some(Vec2::new(1.0, 260.0)), color: Color::NONE, ..default() },
-                Transform::from_xyz(run.tip.x + shift.x, run.tip.y + shift.y, 0.25),
+                Transform::from_xyz(run.tip.x + shift.x, run.tip.y + shift.y, 0.25).with_rotation(Quat::from_rotation_z(run.lane.to_angle())),
                 PlayerWalkway,
             ));
         }
@@ -742,7 +758,7 @@ pub fn run_docking(
         for e in &notes {
             commands.entity(e).despawn();
         }
-        spawn_note(&mut commands, &site_name, line, keys);
+        spawn_note(&mut commands, &site_name, &line, keys);
     }
 
     tf.translation.x = run.pos.x + shift.x;
@@ -760,18 +776,21 @@ pub fn run_docking(
         let on = if lit { (((run.clock * 6.0 - light.order as f32) * 0.7).sin() * 0.5 + 0.5).powi(2) } else { 0.0 };
         sprite.color = Color::srgba(1.0, 0.85, 0.45, 0.25 + on * 0.75);
         // Carried along with a station that moves.
-        ltf.translation.x = run.berth.x + GATE * (1.0 - light.order as f32 / 8.0) + shift.x;
-        ltf.translation.y = run.berth.y + light.side * 2_200.0 + shift.y;
+        let at = lane_light(run, light.order, light.side) + shift;
+        ltf.translation.x = at.x;
+        ltf.translation.y = at.y;
     }
     // The walkway reaches from the berth tip to the ship's near side.
     let berth = run.berth;
-    let reach = (berth.x - run.ship_edge - run.tip.x).max(1.0);
+    let (lane_dir, tip) = (run.lane, run.tip);
+    let reach = ((berth - tip).dot(lane_dir) - run.ship_edge).max(1.0);
     for (_, mut sprite, mut wtf) in &mut walkway {
         let l = (reach * run.walk).max(1.0);
         sprite.custom_size = Some(Vec2::new(l, 260.0));
         sprite.color = if run.walk > 0.0 { Color::WHITE } else { Color::NONE };
-        wtf.translation.x = run.tip.x + l * 0.5 + shift.x;
-        wtf.translation.y = run.tip.y + shift.y;
+        let at = tip + lane_dir * (l * 0.5) + shift;
+        wtf.translation.x = at.x;
+        wtf.translation.y = at.y;
     }
 
     if step == Step::Going {
@@ -789,7 +808,9 @@ pub fn run_docking(
         for (_, mut sprite, mut wtf) in &mut walkway {
             sprite.custom_size = Some(Vec2::new(reach, 260.0));
             sprite.color = Color::WHITE;
-            wtf.translation.x = run.tip.x + reach * 0.5 + shift.x;
+            let at = tip + lane_dir * (reach * 0.5) + shift;
+            wtf.translation.x = at.x;
+            wtf.translation.y = at.y;
         }
         if run.anchor.is_some() {
             docking.arrived_starport = true;
@@ -801,8 +822,10 @@ pub fn run_docking(
         for (e, ..) in &walkway {
             commands.entity(e).despawn();
         }
-        vel.0 = Vec2::X * if skip { 0.0 } else { speed };
+        vel.0 = lane_dir * if skip { 0.0 } else { speed };
         physics.throttle = 0.0;
+        // Clear of the berth: anyone may have it now.
+        docking.berth = None;
     }
     for (e, ..) in &lane {
         commands.entity(e).despawn();
@@ -811,6 +834,11 @@ pub fn run_docking(
         commands.entity(e).despawn();
     }
     docking.run = None;
+}
+
+/// A lane light: `order` 0 at the gate, in toward the berth; `side` +1 or -1.
+fn lane_light(run: &Run, order: usize, side: f32) -> Vec2 {
+    run.berth + run.lane * (GATE * (1.0 - order as f32 / 8.0)) + run.lane.perp() * (side * run.lane_half)
 }
 
 fn spawn_note(commands: &mut Commands, station: &str, line: &str, keys: &str) {
@@ -849,16 +877,35 @@ fn spawn_note(commands: &mut Commands, station: &str, line: &str, keys: &str) {
 pub fn note_moored(
     mut docking: ResMut<Docking>,
     stations: Res<SystemStations>,
-    ship: Query<&Transform, With<Ship>>,
+    ship: Query<(&Transform, Option<&crate::ship::collision::Collider>), With<Ship>>,
+    rafts: Query<(Entity, &super::raft_life::RaftLive, &GlobalTransform)>,
 ) {
     if docking.moored_at.is_some() {
         return;
     }
-    let Ok(tf) = ship.single() else { return };
-    docking.moored_at = stations.nearest_in_range(tf.translation.truncate()).map(|s| s.index);
+    let Ok((tf, collider)) = ship.single() else { return };
+    let at = tf.translation.truncate();
+    let Some(site) = stations.nearest_in_range(at) else { return };
+    docking.moored_at = Some(site.index);
+    // Opened docked (a load, a new game): which berth it's in, so it's held.
+    if docking.berth.is_none() {
+        let ship_radius = collider.map(|c| c.bound_center.length() + c.bound_radius).unwrap_or(1_200.0);
+        let footprint = collider.map_or(super::berths::Footprint::round(ship_radius), |c| super::berths::Footprint::of(&c.circles));
+        let east = super::berths::east_lane(site.radius(), ship_radius);
+        docking.berth = raft_at(rafts.iter(), site.pos).and_then(|(e, live)| Some((e, super::berths::berth_at(live, &footprint, east, at - site.pos)?)));        if let Some((_, b)) = &docking.berth {
+            info!("DOCK moored at {}: {}", site.name, b.called());
+        }
+    }
 }
 
-/// Launching: cast off and be drawn out, unless docking is Instant.
+/// The Raft of the system station at `pos`: the one standing there.
+pub(crate) fn raft_at<'a>(rafts: impl Iterator<Item = (Entity, &'a super::raft_life::RaftLive, &'a GlobalTransform)>, pos: Vec2) -> Option<(Entity, &'a super::raft_life::RaftLive)> {
+    rafts.filter(|(_, _, tf)| tf.translation().truncate().distance(pos) < 2_000.0).map(|(e, l, _)| (e, l)).next()
+}
+
+/// Launching: cast off and be drawn out, unless docking is Instant. Out
+/// along the lane of the berth it's in: the one it was called to, or after a
+/// load, the one it's sitting in.
 pub fn begin_cast_off(
     mut commands: Commands,
     mut docking: ResMut<Docking>,
@@ -866,7 +913,9 @@ pub fn begin_cast_off(
     stations: Res<SystemStations>,
     ship: Query<(&Transform, Option<&crate::ship::collision::Collider>), With<Ship>>,
     walkways: Query<Entity, With<PlayerWalkway>>,
+    rafts: Query<(Entity, &super::raft_life::RaftLive, &GlobalTransform)>,
 ) {
+    let held = docking.berth.take();
     let Some(station) = docking.moored_at.take() else { return };
     if style(&settings) == 2 || docking.busy() {
         for e in &walkways {
@@ -877,22 +926,34 @@ pub fn begin_cast_off(
     let Ok((tf, collider)) = ship.single() else { return };
     let Some(site) = stations.sites.iter().find(|s| s.index == station) else { return };
     let ship_radius = collider.map(|c| c.bound_center.length() + c.bound_radius).unwrap_or(1_200.0);
+    let footprint = collider.map_or(super::berths::Footprint::round(ship_radius), |c| super::berths::Footprint::of(&c.circles));
     let at = tf.translation.truncate();
-    let mut run = Run::new(
-        station,
-        Leg::CastOff,
-        at,
-        0.0,
-        at,
-        site.pos,
-        super::home_base::station_extent(site.index),
-        site.pos + Vec2::X * site.radius(),
-        ship_radius * 0.8,
-        style(&settings) == 1,
-    );
+    let east = super::berths::east_lane(site.radius(), ship_radius);
+    let found = held.or_else(|| {
+        let (e, live) = raft_at(rafts.iter(), site.pos)?;
+        super::berths::berth_at(live, &footprint, east.clone(), at - site.pos).map(|b| (e, b))
+    });
+    // Where it actually is: the berth's lane, from here.
+    let mut berth = found.as_ref().map_or(east, |(_, b)| b.clone());
+    berth.park = at - site.pos;
+    let mut run = Run::new(station, Leg::CastOff, at, 0.0, site.pos, super::home_base::station_extent(site.index), &berth, ship_radius, style(&settings) == 1);
     run.walk = 1.0;
-    run.note = Some(("hatch shut  -  walkway in", "F skips"));
+    run.note = Some(("hatch shut  -  walkway in".into(), "F skips"));
+    info!("DOCK casting off from {}: out to the {}", site.name, berth.side());
     docking.run = Some(run);
+    docking.berth = found;
+}
+
+/// The berth the player has called or sits in is theirs: no trader is
+/// given it. Every other station's is free.
+pub fn hold_player_berth(docking: Res<Docking>, mut rafts: Query<(Entity, &mut super::raft_life::RaftLive)>) {
+    let held = docking.berth.as_ref().and_then(|(e, b)| Some((*e, b.slot?)));
+    for (e, mut live) in &mut rafts {
+        let want = held.filter(|(r, _)| *r == e).map(|(_, s)| s);
+        if live.player != want {
+            live.player = want;
+        }
+    }
 }
 
 pub struct DockingPlugin;
@@ -902,6 +963,7 @@ impl Plugin for DockingPlugin {
         app.init_resource::<Docking>()
             .add_systems(Update, note_moored.run_if(in_state(GameState::StationDocked)))
             .add_systems(OnEnter(GameState::Exploring), begin_cast_off)
+            .add_systems(Update, hold_player_berth)
             .add_systems(
                 PostUpdate,
                 run_docking
@@ -927,7 +989,8 @@ mod tests {
         let mut docking = Docking::default();
         let settings = crate::ui::menu_buttons::GameSettings::default();
         let from = station + Vec2::new(30_000.0, 8_000.0);
-        assert!(begin_docking_at(&mut docking, &settings, Entity::PLACEHOLDER, "Port".into(), station, tip, 22_000.0, from, 0.0, 1_200.0));
+        let east = crate::world::berths::east_lane(tip, 1_200.0);
+        assert!(begin_docking_at(&mut docking, &settings, Entity::PLACEHOLDER, "Port".into(), station, &east, 22_000.0, from, 0.0, 1_200.0, String::new()));
         let mut run = docking.run.clone().unwrap();
         assert_eq!(run.origin, station);
         run.started = true;
@@ -948,7 +1011,7 @@ mod tests {
             last = run.pos;
         }
         assert_eq!(step, Step::Docked, "never docked in {t:.0} s");
-        assert_eq!(run.berth, berth_position(station, tip, 1_200.0));
+        assert_eq!(run.berth, super::super::home_base::berth_position(station, tip, 1_200.0));
         // Where it ends up on screen is the berth, carried along.
         assert!((run.pos - run.berth).length() < 1.0);
     }
@@ -960,17 +1023,21 @@ mod tests {
         let (tip, extent) = (14_000.0, 22_000.0);
         let from = Vec2::new(60_000.0, 5_000.0);
         // The planet behind the station: the lane east is clear.
-        assert!(starport_lane_clear(from, station, tip, extent, 1_200.0, &[(Vec2::new(-60_000.0, 0.0), 30_000.0)]));
+        assert!(starport_lane_clear(from, station, &crate::world::berths::east_lane(tip, 1_200.0), extent, 1_200.0, &[(Vec2::new(-60_000.0, 0.0), 30_000.0)]));
         // The planet east of it: the lane runs into it.
-        assert!(!starport_lane_clear(from, station, tip, extent, 1_200.0, &[(Vec2::new(55_000.0, 0.0), 25_000.0)]));
+        assert!(!starport_lane_clear(from, station, &crate::world::berths::east_lane(tip, 1_200.0), extent, 1_200.0, &[(Vec2::new(55_000.0, 0.0), 25_000.0)]));
     }
 
     const DT: f32 = 1.0 / 60.0;
 
+    fn test_berth(park: Vec2, lane: Vec2, tip: Vec2) -> crate::world::berths::Berth {
+        crate::world::berths::Berth { slot: None, park, lane, tip, ship_edge: 1_000.0, lane_half: 2_200.0, size: crate::world::berths::BerthSize::Large }
+    }
+
     fn docking_run(from: Vec2, angle: f32, vel: Vec2, short: bool) -> Run {
         let station = Vec2::ZERO;
         let berth = Vec2::new(20_000.0, 0.0);
-        let mut run = Run::new(0, Leg::Brake, from, angle, berth, station, 15_000.0, Vec2::new(14_000.0, 0.0), 1_000.0, short);
+        let mut run = Run::new(0, Leg::Brake, from, angle, station, 15_000.0, &test_berth(berth, Vec2::X, Vec2::new(14_000.0, 0.0)), 1_250.0, short);
         run.started = true;
         run.vel = vel;
         run
@@ -1043,7 +1110,7 @@ mod tests {
     #[test]
     fn the_way_to_the_gate_arrives_along_the_lane() {
         let gate = Vec2::new(29_000.0, 0.0);
-        let p = transit_path(Vec2::new(60_000.0, 9_000.0), gate, Vec2::ZERO, 15_000.0, 1_000.0);
+        let p = transit_path(Vec2::new(60_000.0, 9_000.0), gate, Vec2::X, Vec2::ZERO, 15_000.0, 1_000.0);
         assert_eq!(*p.last().unwrap(), gate);
         // Heading in toward the station at the end.
         let n = p.len();
@@ -1061,7 +1128,7 @@ mod tests {
         for ring in [extent * 0.6, extent + 2_000.0, 30_000.0, 90_000.0] {
             for i in 0..48 {
                 let from = station + Vec2::from_angle(std::f32::consts::TAU * i as f32 / 48.0) * ring;
-                let p = transit_path(from, gate, station, extent, ship);
+                let p = transit_path(from, gate, Vec2::X, station, extent, ship);
                 assert_eq!(*p.last().unwrap(), gate);
                 for w in p.windows(2) {
                     assert!(w[0].distance(w[1]) <= 1_000.5, "a step of {:.0}", w[0].distance(w[1]));
@@ -1087,21 +1154,59 @@ mod tests {
     #[test]
     fn the_way_round_is_the_short_way() {
         let gate = Vec2::new(29_000.0, 0.0);
-        let north = transit_path(Vec2::new(-30_000.0, 8_000.0), gate, Vec2::ZERO, 15_000.0, 1_000.0);
+        let north = transit_path(Vec2::new(-30_000.0, 8_000.0), gate, Vec2::X, Vec2::ZERO, 15_000.0, 1_000.0);
         assert!(north.iter().all(|p| p.y > -1_000.0 || p.x > 15_000.0), "north-west went under");
-        let south = transit_path(Vec2::new(-30_000.0, -8_000.0), gate, Vec2::ZERO, 15_000.0, 1_000.0);
+        let south = transit_path(Vec2::new(-30_000.0, -8_000.0), gate, Vec2::X, Vec2::ZERO, 15_000.0, 1_000.0);
         assert!(south.iter().all(|p| p.y < 1_000.0 || p.x > 15_000.0), "south-west went over");
     }
 
     #[test]
     fn casting_off_hands_the_ship_back_moving() {
         let berth = Vec2::new(20_000.0, 0.0);
-        let mut run = Run::new(0, Leg::CastOff, berth, 0.0, berth, Vec2::ZERO, 15_000.0, Vec2::new(14_000.0, 0.0), 1_000.0, false);
+        let mut run = Run::new(0, Leg::CastOff, berth, 0.0, Vec2::ZERO, 15_000.0, &test_berth(berth, Vec2::X, Vec2::new(14_000.0, 0.0)), 1_250.0, false);
         run.started = true;
         run.walk = 1.0;
         let secs = fly(&mut run, Step::Clear);
         assert!(run.speed > 1_000.0, "dropped dead at {}", run.speed);
         assert!((6.0..30.0).contains(&secs), "casting off took {secs}s");
+    }
+
+    /// A berth on the north side: in round the station, down its lane to
+    /// the berth nose east, and out again the same way, turned onto the lane
+    /// before the main engines light.
+    #[test]
+    fn a_side_berth_is_flown_in_and_out_along_its_own_lane() {
+        for (park, lane) in [(Vec2::new(6_000.0, 16_000.0), Vec2::Y), (Vec2::new(-17_000.0, 3_000.0), Vec2::NEG_X), (Vec2::new(-4_000.0, -16_500.0), Vec2::NEG_Y)] {
+            let tip = park - lane * 2_000.0;
+            for from in [Vec2::new(60_000.0, 0.0), Vec2::new(-50_000.0, -30_000.0), Vec2::new(0.0, 70_000.0)] {
+                let mut run = Run::new(0, Leg::Brake, from, 1.0, Vec2::ZERO, 15_000.0, &test_berth(park, lane, tip), 1_250.0, false);
+                run.started = true;
+                // On the lane for the whole final approach.
+                let mut on_lane = true;
+                let h = Handling::of(false);
+                for _ in 0..60 * 120 {
+                    let step = run.advance(DT);
+                    if matches!(run.leg, Leg::Final | Leg::Contact) {
+                        on_lane &= (run.pos - park).perp_dot(lane).abs() < 1.0;
+                        assert!(run.angle.abs() < 1e-3, "not nose east coming in");
+                    }
+                    if step != Step::Going {
+                        break;
+                    }
+                }
+                let _ = h;
+                assert_eq!(run.leg, Leg::Berth, "from {from} to {park}: never docked");
+                assert!(on_lane, "came in off the lane to {park}");
+                assert!(run.pos.distance(park) < 1.0);
+            }
+            let mut run = Run::new(0, Leg::CastOff, park, 0.0, Vec2::ZERO, 15_000.0, &test_berth(park, lane, tip), 1_250.0, false);
+            run.started = true;
+            run.walk = 1.0;
+            fly(&mut run, Step::Clear);
+            assert!(wrap(run.angle - lane.to_angle()).abs() < 0.06, "left {lane} facing {}", run.angle);
+            assert!((run.pos - park).dot(lane) >= GATE, "didn't leave along {lane}");
+            assert!((run.pos - park).perp_dot(lane).abs() < 1.0, "strayed off the lane");
+        }
     }
 
     #[test]

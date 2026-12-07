@@ -9,6 +9,7 @@ mod chunks;
 mod biomes;
 pub mod home_base;
 pub mod raft;
+pub mod berths;
 pub mod docking;
 pub mod raft_art;
 pub mod raft_life;

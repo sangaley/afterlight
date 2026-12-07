@@ -86,6 +86,9 @@ pub struct RaftLive {
     /// Berths held by visiting traders (ai_ship::traffic): berth -> ship id.
     /// They come and go with their trade, not with the station's own churn.
     pub visitors: std::collections::HashMap<usize, u32>,
+    /// The berth the player has called or is parked in (world::berths):
+    /// no trader is given it.
+    pub player: Option<usize>,
 }
 
 impl RaftLive {
@@ -152,6 +155,7 @@ impl RaftLive {
             next_arrive: 5.0,
             rng,
             visitors: Default::default(),
+            player: None,
         }
     }
 
@@ -503,7 +507,7 @@ fn pick_refugee(live: &mut RaftLive, loss: &std::collections::HashMap<&'static s
     // Every empty berth they fit, their quarter first.
     let mut best: Vec<(f32, usize, Mooring)> = Vec::new();
     for (i, spare) in live.plan.spares.iter().enumerate() {
-        if spare.slot.is_none_or(|s| live.busy.contains(&s)) {
+        if spare.slot.is_none_or(|s| live.busy.contains(&s) || live.player == Some(s)) {
             continue;
         }
         let fitted = theirs.iter().filter_map(|d| refit(spare, d)).next().unwrap_or_else(|| spare.clone());
@@ -551,7 +555,7 @@ pub fn berth_for(live: &RaftLive, faction: AiShipType, class: Option<&'static st
     let mut best: Option<(i32, usize, Mooring)> = None;
     for (i, spare) in live.plan.spares.iter().enumerate() {
         let Some(slot) = spare.slot else { continue };
-        if live.busy.contains(&slot) || live.visitors.contains_key(&slot) {
+        if live.busy.contains(&slot) || live.visitors.contains_key(&slot) || live.player == Some(slot) {
             continue;
         }
         let (score, m) = match design.and_then(|d| refit(spare, d)) {
