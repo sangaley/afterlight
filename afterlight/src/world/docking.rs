@@ -177,8 +177,9 @@ pub struct Run {
     pub berth: Vec2,
     pub station_pos: Vec2,
     pub extent: f32,
-    /// The way to the gate (a cubic) and its length table, set at transit.
-    pub path: [Vec2; 4],
+    /// The way to the gate (a dense polyline, `transit_path`) and its
+    /// length table, set at transit.
+    pub path: Vec<Vec2>,
     pub lut: Vec<f32>,
     pub s: f32,
     /// Seconds turned about and holding at the gate.
@@ -223,7 +224,7 @@ impl Run {
             berth,
             station_pos,
             extent,
-            path: [at; 4],
+            path: vec![at],
             lut: Vec::new(),
             s: 0.0,
             held: 0.0,
@@ -271,8 +272,8 @@ impl Run {
                         self.to(Leg::Hold);
                         self.note = Some(("holding at the gate  -  turning about", "hands off  -  F skips"));
                     } else {
-                        self.path = transit_path(self.pos, self.gate(), self.station_pos, self.extent);
-                        self.lut = arc_table(&self.path);
+                        self.path = transit_path(self.pos, self.gate(), self.station_pos, self.extent, self.ship_edge / 0.8);
+                        self.lut = path_lengths(&self.path);
                         self.s = 0.0;
                         self.speed = 0.0;
                         self.to(Leg::Transit);
@@ -282,8 +283,9 @@ impl Run {
             }
             Leg::Transit => {
                 let total = *self.lut.last().unwrap_or(&0.0);
-                let u = t_at(&self.lut, self.s);
-                let tangent = bezier_tangent(&self.path, u);
+                // The way it runs here: looked at a little either side, so
+                // the corners of the polyline don't jerk the nose.
+                let tangent = point_at(&self.path, &self.lut, self.s + 200.0) - point_at(&self.path, &self.lut, self.s - 200.0);
                 let heading = if tangent.length() > 1e-3 { tangent.to_angle() } else { self.angle };
                 let err = turn(&mut self.angle, &mut self.omega, heading, dt, &h);
                 // Turned onto the course before it burns: no crabbing along.
@@ -296,7 +298,7 @@ impl Run {
                     self.throttle = 1.0;
                 }
                 self.s = (self.s + self.speed * dt).min(total);
-                self.pos = bezier(&self.path, t_at(&self.lut, self.s));
+                self.pos = point_at(&self.path, &self.lut, self.s);
                 if left - self.speed * dt <= 1.0 && self.speed < 120.0 {
                     self.pos = self.gate();
                     self.speed = 0.0;
@@ -414,38 +416,29 @@ pub fn bezier(p: &[Vec2; 4], t: f32) -> Vec2 {
     p[0] * u * u * u + p[1] * 3.0 * u * u * t + p[2] * 3.0 * u * t * t + p[3] * t * t * t
 }
 
-/// The cubic's direction at `t`.
-fn bezier_tangent(p: &[Vec2; 4], t: f32) -> Vec2 {
-    let u = 1.0 - t;
-    (p[1] - p[0]) * 3.0 * u * u + (p[2] - p[1]) * 6.0 * u * t + (p[3] - p[2]) * 3.0 * t * t
-}
-
-const ARC_STEPS: usize = 96;
-
-/// The cubic's length from its start at each of ARC_STEPS + 1 even steps.
-fn arc_table(p: &[Vec2; 4]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(ARC_STEPS + 1);
+/// A polyline's length from its start at each of its points.
+fn path_lengths(p: &[Vec2]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(p.len());
     let mut sum = 0.0;
-    let mut last = p[0];
-    out.push(0.0);
-    for i in 1..=ARC_STEPS {
-        let at = bezier(p, i as f32 / ARC_STEPS as f32);
-        sum += at.distance(last);
-        last = at;
+    for (i, at) in p.iter().enumerate() {
+        if i > 0 {
+            sum += at.distance(p[i - 1]);
+        }
         out.push(sum);
     }
     out
 }
 
-/// The cubic's parameter at distance `s` along it.
-fn t_at(lut: &[f32], s: f32) -> f32 {
-    if lut.len() < 2 {
-        return 1.0;
+/// The point `s` along a polyline with lengths `lut`, held to its ends.
+fn point_at(p: &[Vec2], lut: &[f32], s: f32) -> Vec2 {
+    if p.len() < 2 || lut.len() != p.len() {
+        return p.last().copied().unwrap_or(Vec2::ZERO);
     }
-    let i = lut.partition_point(|l| *l < s).clamp(1, lut.len() - 1);
+    let s = s.clamp(0.0, *lut.last().unwrap());
+    let i = lut.partition_point(|l| *l < s).clamp(1, p.len() - 1);
     let (a, b) = (lut[i - 1], lut[i]);
     let f = if b > a { ((s - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
-    ((i - 1) as f32 + f) / (lut.len() - 1) as f32
+    p[i - 1].lerp(p[i], f)
 }
 
 fn ease(t: f32) -> f32 {
@@ -484,21 +477,91 @@ fn turn(angle: &mut f32, omega: &mut f32, target: f32, dt: f32, h: &Handling) ->
     wrap(target - *angle).abs()
 }
 
+/// Room the way in keeps past the station's furthest reach (platforms
+/// included) and the ship's own.
+const ROUND_CLEAR: f32 = 3_000.0;
+/// Out past the gate, where the way in turns onto the lane.
+const OUTSIDE: f32 = 7_000.0;
+
 /// The way to the gate at `gate` (out along the lane from the berth) for a
-/// station at `station` reaching `extent` from its centre: it arrives
-/// heading in along the lane, and goes round the north or south side first
-/// if the ship starts west of the station's open face.
-pub fn transit_path(from: Vec2, gate: Vec2, station: Vec2, extent: f32) -> [Vec2; 4] {
-    let berth = gate - Vec2::X * GATE;
-    let outside = gate + Vec2::X * 7_000.0;
-    if from.x > berth.x - 1_000.0 {
-        // Already on the open side: swing out and come in along the lane.
-        [from, from.lerp(outside, 0.5), outside, gate]
-    } else {
-        let side = if from.y >= station.y { 1.0 } else { -1.0 };
-        let round = Vec2::new(berth.x + 4_000.0, station.y + side * (extent + 6_000.0));
-        [from, round, outside + Vec2::Y * side * 3_000.0, gate]
+/// station at `station` reaching `extent` from its centre, flown by a ship
+/// reaching `ship_radius`: round the station, never across it, and in along
+/// the lane at the end. A dense polyline (a point every km or less).
+///
+/// It used to be one cubic that only knew "east of the berth or not": from
+/// the west or close in at the side, the curve cut straight over the
+/// station's arms. Now the station is a circle of its whole reach and the
+/// way goes round it: off on a tangent, along the circle, and away on a
+/// tangent to a point out past the gate, then in. Started inside the circle,
+/// it first backs straight out.
+pub fn transit_path(from: Vec2, gate: Vec2, station: Vec2, extent: f32, ship_radius: f32) -> Vec<Vec2> {
+    let r = extent + ship_radius + ROUND_CLEAR;
+    // Out past the gate on the lane, and outside the circle.
+    let mut outside = gate + Vec2::X * OUTSIDE;
+    let dy = outside.y - station.y;
+    if outside.distance(station) < r + 1_000.0 && dy.abs() < r + 1_000.0 {
+        outside.x = station.x + ((r + 1_000.0).powi(2) - dy * dy).sqrt();
     }
+    let mut points = vec![from];
+    // Inside the circle: straight out first, the way it is from the middle.
+    let mut start = from;
+    if from.distance(station) < r {
+        start = station + (from - station).normalize_or(Vec2::X) * r;
+        points.push(start);
+    }
+    let blocked = segment_distance(station, start, outside) < r - 1.0;
+    if blocked {
+        let (ds, dq) = (start - station, outside - station);
+        let (phi_s, phi_q) = (ds.to_angle(), dq.to_angle());
+        let alpha_s = (r / ds.length().max(r)).clamp(-1.0, 1.0).acos();
+        let alpha_q = (r / dq.length().max(r)).clamp(-1.0, 1.0).acos();
+        let tau = std::f32::consts::TAU;
+        // Anticlockwise: off at phi_s + alpha_s, on to phi_q - alpha_q;
+        // clockwise the other way. The shorter way round.
+        let ccw = ((phi_q - alpha_q) - (phi_s + alpha_s)).rem_euclid(tau);
+        let cw = ((phi_s - alpha_s) - (phi_q + alpha_q)).rem_euclid(tau);
+        let (a0, span) = if ccw <= cw { (phi_s + alpha_s, ccw) } else { (phi_s - alpha_s, -cw) };
+        let steps = ((span.abs() / 6.0_f32.to_radians()).ceil() as usize).max(1);
+        for i in 0..=steps {
+            let a = a0 + span * i as f32 / steps as f32;
+            points.push(station + Vec2::from_angle(a) * r);
+        }
+    }
+    // Away to the point out past the gate and in along the lane: a cubic
+    // that leaves the way it was going and comes in heading west.
+    let leave = *points.last().unwrap();
+    let going = if points.len() >= 2 { (leave - points[points.len() - 2]).normalize_or(outside - leave) } else { (outside - leave).normalize_or(Vec2::NEG_X) };
+    let reach = leave.distance(outside) * 0.5;
+    let tail = [leave, leave + going * reach, outside, gate];
+    for i in 1..=24 {
+        points.push(bezier(&tail, i as f32 / 24.0));
+    }
+    densify(&points, 1_000.0)
+}
+
+/// The nearest a segment `a`-`b` comes to `c`.
+fn segment_distance(c: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let t = if ab.length_squared() > 0.0 { ((c - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+    (a + ab * t).distance(c)
+}
+
+/// A polyline with no step longer than `step`.
+fn densify(points: &[Vec2], step: f32) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = Vec::with_capacity(points.len() * 2);
+    for (i, p) in points.iter().enumerate() {
+        if i > 0 {
+            let a = points[i - 1];
+            let n = (a.distance(*p) / step).ceil() as usize;
+            for k in 1..n {
+                out.push(a.lerp(*p, k as f32 / n as f32));
+            }
+        }
+        if out.last() != Some(p) {
+            out.push(*p);
+        }
+    }
+    out
 }
 
 /// Start docking at `station`'s berth. Returns false if it's Instant.
@@ -541,8 +604,7 @@ pub fn begin_docking_at(
 pub fn starport_lane_clear(from: Vec2, station_pos: Vec2, tip: f32, extent: f32, ship_radius: f32, planets: &[(Vec2, f32)]) -> bool {
     let berth = berth_position(station_pos, tip, ship_radius);
     let gate = berth + Vec2::X * GATE;
-    let path = transit_path(from, gate, station_pos, extent);
-    let mut points: Vec<Vec2> = (0..=48).map(|i| bezier(&path, i as f32 / 48.0)).collect();
+    let mut points = transit_path(from, gate, station_pos, extent, ship_radius);
     points.extend((0..=24).map(|i| berth.lerp(gate + Vec2::X * 7_000.0, i as f32 / 24.0)));
     planets.iter().all(|(c, r)| points.iter().all(|p| p.distance(*c) > r + ship_radius + 1_500.0))
 }
@@ -981,10 +1043,54 @@ mod tests {
     #[test]
     fn the_way_to_the_gate_arrives_along_the_lane() {
         let gate = Vec2::new(29_000.0, 0.0);
-        let p = transit_path(Vec2::new(60_000.0, 9_000.0), gate, Vec2::ZERO, 15_000.0);
-        assert_eq!(bezier(&p, 1.0), gate);
+        let p = transit_path(Vec2::new(60_000.0, 9_000.0), gate, Vec2::ZERO, 15_000.0, 1_000.0);
+        assert_eq!(*p.last().unwrap(), gate);
         // Heading in toward the station at the end.
-        assert!(bezier_tangent(&p, 1.0).x < 0.0);
+        let n = p.len();
+        assert!((p[n - 1] - p[n - 2]).x < 0.0);
+    }
+
+    /// Wherever the ship starts -- far off on any side, close in beside the
+    /// arms, even inside the station's reach -- the way to the gate never
+    /// crosses the station: it goes round. (From the west it used to cut
+    /// straight over the arms.)
+    #[test]
+    fn the_way_in_goes_round_the_station_never_across_it() {
+        let (station, extent, ship) = (Vec2::new(3_000.0, -2_000.0), 15_000.0, 1_000.0);
+        let gate = station + Vec2::new(29_000.0, 0.0);
+        for ring in [extent * 0.6, extent + 2_000.0, 30_000.0, 90_000.0] {
+            for i in 0..48 {
+                let from = station + Vec2::from_angle(std::f32::consts::TAU * i as f32 / 48.0) * ring;
+                let p = transit_path(from, gate, station, extent, ship);
+                assert_eq!(*p.last().unwrap(), gate);
+                for w in p.windows(2) {
+                    assert!(w[0].distance(w[1]) <= 1_000.5, "a step of {:.0}", w[0].distance(w[1]));
+                }
+                // Started inside, the first steps are on the way out.
+                let inside = from.distance(station) < extent + ship;
+                let mut out_yet = !inside;
+                for (k, at) in p.iter().enumerate() {
+                    let d = at.distance(station);
+                    if !out_yet {
+                        assert!(k == 0 || d >= p[k - 1].distance(station) - 1.0, "from {from}: turned back in before it was out");
+                        out_yet = d >= extent + ship;
+                        continue;
+                    }
+                    assert!(d >= extent + ship, "from {from} (ring {ring}): {:.0} u into the station at {at}", extent + ship - d);
+                }
+            }
+        }
+    }
+
+    /// The way round is the short way: from the north-west it goes over
+    /// the top, from the south-west under the bottom.
+    #[test]
+    fn the_way_round_is_the_short_way() {
+        let gate = Vec2::new(29_000.0, 0.0);
+        let north = transit_path(Vec2::new(-30_000.0, 8_000.0), gate, Vec2::ZERO, 15_000.0, 1_000.0);
+        assert!(north.iter().all(|p| p.y > -1_000.0 || p.x > 15_000.0), "north-west went under");
+        let south = transit_path(Vec2::new(-30_000.0, -8_000.0), gate, Vec2::ZERO, 15_000.0, 1_000.0);
+        assert!(south.iter().all(|p| p.y < 1_000.0 || p.x > 15_000.0), "south-west went over");
     }
 
     #[test]
@@ -999,11 +1105,12 @@ mod tests {
     }
 
     #[test]
-    fn arc_lengths_find_their_place_on_the_curve() {
-        let p = [Vec2::ZERO, Vec2::new(1_000.0, 0.0), Vec2::new(2_000.0, 0.0), Vec2::new(3_000.0, 0.0)];
-        let lut = arc_table(&p);
+    fn lengths_find_their_place_on_the_way() {
+        let p = vec![Vec2::ZERO, Vec2::new(1_000.0, 0.0), Vec2::new(3_000.0, 0.0)];
+        let lut = path_lengths(&p);
         assert!((lut.last().unwrap() - 3_000.0).abs() < 1.0);
-        let mid = bezier(&p, t_at(&lut, 1_500.0));
-        assert!((mid.x - 1_500.0).abs() < 20.0, "{mid}");
+        assert!((point_at(&p, &lut, 1_500.0).x - 1_500.0).abs() < 1.0);
+        assert_eq!(point_at(&p, &lut, -50.0), Vec2::ZERO);
+        assert_eq!(point_at(&p, &lut, 9_000.0), Vec2::new(3_000.0, 0.0));
     }
 }
