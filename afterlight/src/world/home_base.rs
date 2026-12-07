@@ -895,6 +895,7 @@ pub fn station_docking(
     mut next_state: ResMut<NextState<GameState>>,
     mut prompted_for: Local<Option<usize>>,
     (mut docking, settings): (ResMut<super::docking::Docking>, Res<crate::ui::menu_buttons::GameSettings>),
+    rafts: Query<(Entity, &super::raft_life::RaftLive, &GlobalTransform)>,
 ) {
     // A docking sequence in progress has the ship (world::docking).
     if docking.busy() {
@@ -943,12 +944,32 @@ pub fn station_docking(
             .unwrap_or(STARTER_BERTH_RADIUS);
         // Fly it in, unless docking is set to Instant.
         let extent = station_extent(site.index);
+        // Its berth (world::berths): the one called on the way in, or the
+        // smallest free one it fits, nearest first; the east arm's if none.
+        let east = super::berths::east_lane(site.radius(), ship_radius);
+        let called = docking.berth.clone().filter(|_| arrived);
+        let (raft, berth, free) = match called {
+            Some((raft, berth)) => (raft, berth, 0),
+            None => {
+                let footprint = collider.map_or(super::berths::Footprint::round(ship_radius), |c| super::berths::Footprint::of(&c.circles));
+                match super::docking::raft_at(rafts.iter(), site.pos) {
+                    Some((raft, live)) => {
+                        let (berth, free) = super::berths::choose(super::berths::free_berths(live, &footprint), east, ship_pos - site.pos, extent, ship_radius);
+                        (raft, berth, free)
+                    }
+                    None => (Entity::PLACEHOLDER, east, 1),
+                }
+            }
+        };
+        let note = format!("{}  ({} free for your size)", berth.called(), free);
+        info!("DOCK {}: {note}", site.name);
+        docking.berth = Some((raft, berth.clone()));
         if !arrived
-            && super::docking::begin_docking(&mut docking, &settings, site.index, site.pos, site.radius(), extent, ship_pos, physics.rotation, ship_radius)
+            && super::docking::begin_docking(&mut docking, &settings, site.index, site.pos, &berth, extent, ship_pos, physics.rotation, ship_radius, note)
         {
             return;
         }
-        let berth = berth_position(site.pos, site.radius(), ship_radius);
+        let berth = site.pos + berth.park;
         transform.translation.x = berth.x;
         transform.translation.y = berth.y;
         // Square the ship up with the build grid — modules are placed in

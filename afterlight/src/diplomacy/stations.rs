@@ -379,6 +379,7 @@ fn faction_station_docking(
     mut next_state: ResMut<NextState<GameState>>,
     mut prompted: Local<bool>,
     where_: (Res<GalaxyMap>, Res<SystemStreamingManager>),
+    rafts: Query<(Entity, &crate::world::raft_life::RaftLive, &GlobalTransform), With<crate::world::starport_raft::StarportRaft>>,
 ) {
     let (galaxy, streaming) = where_;
     let (mut docking, settings, mut pending, ports) = flying;
@@ -444,10 +445,24 @@ fn faction_station_docking(
     let tip = station_plan(faction).map(|p| crate::world::starport_raft::berth_tip(faction, p.key));
     let extent = streaming.loaded_system.and_then(|id| ports.harbour(id)).map_or(20_000.0, |(_, ring)| ring);
     let bodies: Vec<(Vec2, f32)> = planets.iter().map(|(t, b)| (t.translation.truncate(), b.radius)).collect();
-    if let Some(tip) = tip.filter(|tip| crate::world::docking::starport_lane_clear(pos, here, *tip, extent, ship_radius, &bodies)) {
+    // Its berth (world::berths): the smallest free one the ship fits whose
+    // way in the planet isn't across, nearest first; the east arm's if none.
+    let footprint = collider.map_or(crate::world::berths::Footprint::round(ship_radius), |c| crate::world::berths::Footprint::of(&c.circles));
+    let raft = crate::world::docking::raft_at(rafts.iter(), here);
+    let called = tip.and_then(|tip| {
+        let east = crate::world::berths::east_lane(tip, ship_radius);
+        let free = raft.map_or(Vec::new(), |(_, live)| crate::world::berths::free_berths(live, &footprint));
+        let all = crate::world::berths::ranked(free, east, pos - here, extent, ship_radius);
+        let count = all.len();
+        all.into_iter().find(|b| crate::world::docking::starport_lane_clear(pos, here, b, extent, ship_radius, &bodies)).map(|b| (b, count))
+    });
+    if let Some((berth, free)) = called {
         let angle = physics.map_or(0.0, |p| p.rotation);
-        if crate::world::docking::begin_docking_at(&mut docking, &settings, core, name.clone(), here, tip, extent, pos, angle, ship_radius) {
-            info!("STARPORT docking at {name}: flown in to the east arm's berth");
+        let note = format!("{}  ({} free for your size)", berth.called(), free);
+        let raft = raft.map_or(Entity::PLACEHOLDER, |(e, _)| e);
+        if crate::world::docking::begin_docking_at(&mut docking, &settings, core, name.clone(), here, &berth, extent, pos, angle, ship_radius, note.clone()) {
+            info!("STARPORT docking at {name}: {note}");
+            docking.berth = Some((raft, berth));
             pending.0 = Some((terms, port));
             return;
         }
