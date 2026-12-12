@@ -112,15 +112,19 @@ pub fn story_lead(objective: &SummitObjective) -> Lead {
     Lead { kind: LeadKind::Story, short, goal: objective.clone() }
 }
 
-/// Work: the job in hand (the nearest, if several), or the nearest starport
-/// that will have you, where the Comm directory has people with work.
+/// Work: the job in hand (the one in the system you're in, else the
+/// nearest, if several), or the nearest starport that will have you, where
+/// the Comm directory has people with work.
 pub fn work_lead(w: &World) -> Lead {
     let pos_of = |id: u32| w.galaxy.systems.iter().find(|s| s.id == id).map_or(Vec2::ZERO, |s| s.galaxy_pos);
     let held = w
         .work
         .active()
         .filter(|j| j.story.is_none())
-        .min_by(|a, b| pos_of(a.system()).distance(w.at).total_cmp(&pos_of(b.system()).distance(w.at)));
+        .min_by(|a, b| {
+            let away = |j: &crate::diplomacy::jobs::Job| w.here != Some(j.system());
+            away(a).cmp(&away(b)).then(pos_of(a.system()).distance(w.at).total_cmp(&pos_of(b.system()).distance(w.at)))
+        });
     if let Some(job) = held {
         let system = job.system();
         let short = format!("{} ({}), {}", job.title, job.progress(), name_of(w.galaxy, system));
@@ -401,6 +405,35 @@ mod direction_tests {
         let job = work_lead(&world(&g, &standing, &work, None, &[]));
         assert_eq!(job.goal.system, Some(7));
         assert!(job.short.contains("Survey Kestrel"), "{}", job.short);
+    }
+
+    /// With three jobs in three systems, the one in the system you're in is
+    /// the one shown, wherever the others are.
+    #[test]
+    fn in_a_jobs_system_that_job_is_the_work() {
+        let g = galaxy();
+        let standing = FactionStanding::default();
+        let ids: Vec<u32> = g.systems.iter().map(|s| s.id).take(3).collect();
+        let mut work = Jobs::default();
+        for (n, id) in ids.iter().enumerate() {
+            work.push(Job {
+                id: n as u32,
+                giver: "x".into(),
+                faction: AiShipType::TerranHegemony,
+                kind: JobKind::Survey { system: *id, seconds: 0.0 },
+                title: format!("Survey {n}"),
+                brief: String::new(),
+                reward: 300,
+                status: JobStatus::Active,
+                story: None,
+            });
+        }
+        // Stood at the first system's spot on the map, but in the third.
+        let at = g.systems.iter().find(|s| s.id == ids[0]).unwrap().galaxy_pos;
+        for here in &ids {
+            let w = World { galaxy: &g, standing: &standing, work: &work, here: Some(*here), at, record: None, read: &[] };
+            assert_eq!(work_lead(&w).goal.system, Some(*here));
+        }
     }
 
     /// Explore: the next record first; with none, a place a read log pointed
