@@ -52,6 +52,12 @@ impl RoofQuad {
         }
     }
 
+    /// A whole image, unflipped, at `size`: an overlay quad that is no roof
+    /// (the deck's shading, the path lights).
+    pub fn plain(image: Handle<Image>, color: Color, size: Vec2, transform: Transform) -> Self {
+        RoofQuad { image, rect: None, color, size, transform, flip_x: false, flip_y: false, edge: None }
+    }
+
     /// The four corners in its frame: top-left, top-right, bottom-right,
     /// bottom-left.
     pub fn corners(&self) -> [Vec2; 4] {
@@ -201,6 +207,18 @@ fn build(quads: &[RoofQuad], picked: &[usize], image: Vec2) -> Mesh {
     }
     mesh.insert_indices(Indices::U32(indices));
     mesh
+}
+
+/// All of `quads` as one mesh, each showing its whole image (rects are not
+/// read): for overlays laid in one piece, whatever material draws them.
+pub fn flat_mesh(quads: &[RoofQuad]) -> Mesh {
+    let all: Vec<usize> = (0..quads.len()).collect();
+    build(quads, &all, Vec2::ZERO)
+}
+
+/// Drawn as a sprite of `image` would be: vertex colour times texture.
+pub fn sprite_material(image: &Handle<Image>) -> ColorMaterial {
+    material(image, 1.0)
 }
 
 fn material(image: &Handle<Image>, alpha: f32) -> ColorMaterial {

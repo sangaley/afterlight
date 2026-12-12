@@ -23,6 +23,7 @@ use crate::building::{footprints, grid_to_local, ShipGrid, GRID_SIZE};
 use crate::components::{DestroyedModule, HullDestroyed, HullLayer, HullSegment, Module, Ship};
 
 use super::module_glow::GlowMaterial;
+use super::roof_mesh::RoofQuad;
 
 /// A crisp, faintly cool white: the systems have the colours, and a warm
 /// white was lost among the deck's orange studs.
@@ -83,7 +84,9 @@ pub fn walkway_cells(children: &Children, hull: &Query<&HullSegment, Without<Hul
     floor.difference(&parts).copied().collect()
 }
 
-/// One of a ship's path lights.
+/// One of a ship's path lights: its pools, posts or strips, each drawn as
+/// one mesh (a sprite each used to cost a search of the ship's child list
+/// to take away, every time a block was lost).
 #[derive(Component)]
 pub struct PathLight;
 
@@ -93,6 +96,7 @@ pub fn lay_path_lights(
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<GlowMaterial>>,
+    mut paints: ResMut<Assets<ColorMaterial>>,
     ships: Query<(Entity, &LayoutVersion, &Children), Or<(With<Ship>, With<AiShip>)>>,
     hull: Query<&HullSegment, Without<HullDestroyed>>,
     modules: Query<&Module, Without<DestroyedModule>>,
@@ -100,18 +104,19 @@ pub fn lay_path_lights(
     mut seen_epoch: Local<Option<LayoutEpoch>>,
     mut built: Local<BuiltFrom>,
     mut lit: Local<HashMap<Entity, Vec<Entity>>>,
-    mut pool: Local<Option<(Handle<Mesh>, Handle<GlowMaterial>)>>,
+    mut looks: Local<Option<(Handle<GlowMaterial>, Handle<ColorMaterial>, Handle<ColorMaterial>)>>,
 ) {
     if !enabled() || *seen_epoch == Some(*epoch) {
         return;
     }
     *seen_epoch = Some(*epoch);
-    let (quad, glow) = pool
+    let (glow, post_look, strip_look) = looks
         .get_or_insert_with(|| {
             let c = Color::srgb_u8(LAMP[0], LAMP[1], LAMP[2]).to_linear() * pool_strength();
             (
-                meshes.add(Rectangle::from_size(Vec2::splat(POOL_SIZE))),
                 materials.add(GlowMaterial { colour: c, breath: Vec4::ZERO, mask: assets.load("sprites/path_light/pool.png") }),
+                paints.add(super::roof_mesh::sprite_material(&assets.load("sprites/path_light/post.png"))),
+                paints.add(super::roof_mesh::sprite_material(&assets.load("sprites/path_light/strip.png"))),
             )
         })
         .clone();
@@ -128,39 +133,32 @@ pub fn lay_path_lights(
 
         let walkway = walkway_cells(children, &hull, &modules);
 
-        let mut spawned = Vec::new();
+        let (mut pools, mut posts, mut strips) = (Vec::new(), Vec::new(), Vec::new());
         for (cell, d) in inside_corners(&walkway) {
             let dv = d.as_vec2();
             let corner = grid_to_local(cell) + dv * (GRID_SIZE * 0.5);
             let at = corner - dv * POST_IN;
-            spawned.push(commands.spawn((Mesh2d(quad.clone()), MeshMaterial2d(glow.clone()), Transform::from_translation(at.extend(Z)), PathLight)).id());
-            spawned.push(
-                commands
-                    .spawn((
-                        Sprite { image: assets.load("sprites/path_light/post.png"), color: lamp, custom_size: Some(Vec2::splat(POST_SIZE)), ..default() },
-                        Transform::from_translation(at.extend(Z + 0.002)),
-                        PathLight,
-                    ))
-                    .id(),
-            );
+            pools.push(RoofQuad::plain(Handle::default(), Color::WHITE, Vec2::splat(POOL_SIZE), Transform::from_translation(at.extend(0.0))));
+            posts.push(RoofQuad::plain(Handle::default(), lamp, Vec2::splat(POST_SIZE), Transform::from_translation(at.extend(0.0))));
             // Along the wall's two faces, away from the corner, each just
             // off its face on the walkway side.
             for (run, off) in [(Vec2::new(0.0, dv.y), Vec2::new(-dv.x, 0.0)), (Vec2::new(dv.x, 0.0), Vec2::new(0.0, -dv.y))] {
                 let mid = corner + off * STRIP_IN + run * (STRIP_LEN * 0.5);
-                spawned.push(
-                    commands
-                        .spawn((
-                            Sprite {
-                                image: assets.load("sprites/path_light/strip.png"),
-                                color: lamp,
-                                custom_size: Some(Vec2::new(STRIP_LEN, STRIP_THICK)),
-                                ..default()
-                            },
-                            Transform::from_translation(mid.extend(Z + 0.001)).with_rotation(Quat::from_rotation_z(run.y.atan2(run.x))),
-                            PathLight,
-                        ))
-                        .id(),
-                );
+                strips.push(RoofQuad::plain(
+                    Handle::default(),
+                    lamp,
+                    Vec2::new(STRIP_LEN, STRIP_THICK),
+                    Transform::from_translation(mid.extend(0.0)).with_rotation(Quat::from_rotation_z(run.y.atan2(run.x))),
+                ));
+            }
+        }
+        let mut spawned = Vec::new();
+        if !pools.is_empty() {
+            let mesh = Mesh2d(meshes.add(super::roof_mesh::flat_mesh(&pools)));
+            spawned.push(commands.spawn((mesh, MeshMaterial2d(glow.clone()), Transform::from_xyz(0.0, 0.0, Z), Visibility::Inherited, PathLight)).id());
+            for (quads, look, z) in [(strips, &strip_look, Z + 0.001), (posts, &post_look, Z + 0.002)] {
+                let mesh = Mesh2d(meshes.add(super::roof_mesh::flat_mesh(&quads)));
+                spawned.push(commands.spawn((mesh, MeshMaterial2d(look.clone()), Transform::from_xyz(0.0, 0.0, z), Visibility::Inherited, PathLight)).id());
             }
         }
         if !spawned.is_empty() {

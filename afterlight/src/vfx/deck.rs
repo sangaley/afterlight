@@ -24,6 +24,7 @@ use crate::building::{grid_to_local, GRID_SIZE};
 use crate::components::{DestroyedModule, HullDestroyed, HullSegment, Module, ModuleType, Ship};
 
 use super::path_lights::walkway_cells;
+use super::roof_mesh::RoofQuad;
 
 /// Over the deck (0.1), under the path lights (0.15).
 const RUNNER_Z: f32 = 0.11;
@@ -90,7 +91,13 @@ pub fn lanes(walkway: &HashSet<IVec2>) -> Vec<(IVec2, bool, f32)> {
     out
 }
 
-/// One of a ship's deck overlays.
+/// One of a ship's deck overlays: a layer of it, drawn as one mesh.
+///
+/// A big ship's deck was thousands of sprites, every one despawned and
+/// spawned again whenever a block was lost. Taking each out of a ship's long
+/// child list costs Bevy a search of it, so a ship coming apart cost tens
+/// of milliseconds a frame in this alone. One mesh a layer, rebuilt, is
+/// cheap.
 #[derive(Component)]
 pub struct DeckMark;
 
@@ -98,6 +105,8 @@ pub struct DeckMark;
 pub fn lay_deck(
     mut commands: Commands,
     assets: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
     ships: Query<(Entity, &LayoutVersion, &Children), Or<(With<Ship>, With<AiShip>)>>,
     hull: Query<&HullSegment, Without<HullDestroyed>>,
     modules: Query<&Module, Without<DestroyedModule>>,
@@ -105,12 +114,21 @@ pub fn lay_deck(
     mut seen_epoch: Local<Option<LayoutEpoch>>,
     mut built: Local<BuiltFrom>,
     mut laid: Local<HashMap<Entity, Vec<Entity>>>,
+    mut looks: Local<Option<[Handle<ColorMaterial>; 2]>>,
 ) {
     let (shade, runner) = (on("shade"), on("runner"));
     if !(shade || runner) || *seen_epoch == Some(*epoch) {
         return;
     }
     *seen_epoch = Some(*epoch);
+    let [runner_look, shade_look] = looks
+        .get_or_insert_with(|| {
+            [
+                materials.add(super::roof_mesh::sprite_material(&assets.load("sprites/deck/runner.png"))),
+                materials.add(super::roof_mesh::sprite_material(&assets.load("sprites/deck/shade.png"))),
+            ]
+        })
+        .clone();
     for (ship, version, children) in &ships {
         if !built.is_stale(ship, version) {
             continue;
@@ -120,31 +138,27 @@ pub fn lay_deck(
             commands.entity(old).try_despawn();
         }
         let walkway = walkway_cells(children, &hull, &modules);
-        let mut spawned = Vec::new();
+        let mut lanes_laid = Vec::new();
         if runner {
             for (cell, along_x, across) in lanes(&walkway) {
                 let off = if along_x { Vec2::new(0.0, across) } else { Vec2::new(across, 0.0) } * GRID_SIZE;
                 let at = grid_to_local(cell) + off;
                 let turn = if along_x { 0.0 } else { std::f32::consts::FRAC_PI_2 };
-                spawned.push(
-                    commands
-                        .spawn((
-                            Sprite {
-                                image: assets.load("sprites/deck/runner.png"),
-                                color: Color::srgba(0.78, 0.84, 0.95, 0.4),
-                                // A hair long, so cell meets cell without a seam.
-                                custom_size: Some(Vec2::new(GRID_SIZE + 0.5, GRID_SIZE)),
-                                ..default()
-                            },
-                            Transform::from_translation(at.extend(RUNNER_Z)).with_rotation(Quat::from_rotation_z(turn)),
-                            DeckMark,
-                        ))
-                        .id(),
-                );
+                lanes_laid.push(RoofQuad::plain(
+                    Handle::default(),
+                    Color::srgba(0.78, 0.84, 0.95, 0.4),
+                    // A hair long, so cell meets cell without a seam.
+                    Vec2::new(GRID_SIZE + 0.5, GRID_SIZE),
+                    Transform::from_translation(at.extend(RUNNER_Z)).with_rotation(Quat::from_rotation_z(turn)),
+                ));
             }
         }
+        let mut shades = Vec::new();
         if shade {
-            for &cell in &walkway {
+            // In a fixed order, as the mesh draws them.
+            let mut cells: Vec<IVec2> = walkway.iter().copied().collect();
+            cells.sort_by_key(|c| (c.x, c.y));
+            for cell in cells {
                 for d in [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y] {
                     if walkway.contains(&(cell + d)) {
                         continue;
@@ -153,22 +167,31 @@ pub fn lay_deck(
                     let at = grid_to_local(cell) + dv * (GRID_SIZE - SHADE_DEPTH) * 0.5;
                     // The texture's dark edge is its top (+y); turn it to face the wall.
                     let turn = dv.y.atan2(dv.x) - std::f32::consts::FRAC_PI_2;
-                    spawned.push(
-                        commands
-                            .spawn((
-                                Sprite {
-                                    image: assets.load("sprites/deck/shade.png"),
-                                    color: Color::srgba(1.0, 1.0, 1.0, SHADE_ALPHA),
-                                    custom_size: Some(Vec2::new(GRID_SIZE, SHADE_DEPTH)),
-                                    ..default()
-                                },
-                                Transform::from_translation(at.extend(SHADE_Z)).with_rotation(Quat::from_rotation_z(turn)),
-                                DeckMark,
-                            ))
-                            .id(),
-                    );
+                    shades.push(RoofQuad::plain(
+                        Handle::default(),
+                        Color::srgba(1.0, 1.0, 1.0, SHADE_ALPHA),
+                        Vec2::new(GRID_SIZE, SHADE_DEPTH),
+                        Transform::from_translation(at.extend(SHADE_Z)).with_rotation(Quat::from_rotation_z(turn)),
+                    ));
                 }
             }
+        }
+        let mut spawned = Vec::new();
+        for (quads, look, z) in [(lanes_laid, &runner_look, RUNNER_Z), (shades, &shade_look, SHADE_Z)] {
+            if quads.is_empty() {
+                continue;
+            }
+            spawned.push(
+                commands
+                    .spawn((
+                        Mesh2d(meshes.add(super::roof_mesh::flat_mesh(&quads))),
+                        MeshMaterial2d(look.clone()),
+                        Transform::from_xyz(0.0, 0.0, z),
+                        Visibility::Inherited,
+                        DeckMark,
+                    ))
+                    .id(),
+            );
         }
         if !spawned.is_empty() {
             super::adopt_or_drop(&mut commands, ship, spawned.clone());
@@ -199,7 +222,7 @@ mod tests {
     fn deck_app() -> App {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
-        app.init_asset::<Image>();
+        app.init_asset::<Image>().init_asset::<Mesh>().init_asset::<ColorMaterial>();
         app.insert_resource(LayoutEpoch(1));
         app
     }

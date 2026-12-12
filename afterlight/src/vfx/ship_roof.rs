@@ -2183,7 +2183,12 @@ pub struct RoofLaid(u64);
 
 /// Ships whose roof is laid in a frame at most: a fleet coming into view
 /// spreads its roofs over a few frames.
-const ROOFS_PER_FRAME: usize = 2;
+const ROOFS_PER_FRAME: usize = 4;
+/// And no more once this long has gone on them in a frame. A big ship's
+/// roof takes several milliseconds; two of them in one frame, every frame
+/// while a fight shot them up, were the fights' worst hitches. Small ships
+/// still go a few to a frame.
+const ROOF_BUDGET_S: f64 = 0.0025;
 
 /// Every AI ship wears the full roof too, in its faction's paint and
 /// pattern: laid when the camera pulls out far enough to show it, laid
@@ -2254,8 +2259,12 @@ pub fn update_ai_ship_roofs(
     }
     stale.sort_by_key(|s| s.0);
     let first = *turn_of % stale.len();
-    *turn_of = turn_of.wrapping_add(ROOFS_PER_FRAME);
+    let started = std::time::Instant::now();
     for i in 0..ROOFS_PER_FRAME.min(stale.len()) {
+        if i > 0 && started.elapsed().as_secs_f64() >= ROOF_BUDGET_S {
+            break;
+        }
+        *turn_of = turn_of.wrapping_add(1);
         let (root, key, scars, gt, faction, wrecked, hulls, mods) = stale[(first + i) % stale.len()];
         despawn_on(&mut commands, root);
         let turn = gt.to_scale_rotation_translation().1;
@@ -2332,6 +2341,7 @@ pub fn update_section_roofs(
     }
     let none = Scars::default();
     let mut laid_now = 0;
+    let started = std::time::Instant::now();
     for (section, from, children, gt, roof, kept) in sections.iter() {
         let mine_hull: Vec<(&HullSegment, &Transform)> = children.iter().filter_map(|c| hulls.get(c).ok()).collect();
         let mine_modules: Vec<&Module> = children.iter().filter_map(|c| modules.get(c).ok().map(|(m, _)| m)).collect();
@@ -2347,7 +2357,7 @@ pub fn update_section_roofs(
         if roof.is_some_and(|r| r.key == key) {
             continue;
         }
-        if laid_now >= ROOFS_PER_FRAME {
+        if laid_now >= ROOFS_PER_FRAME || (laid_now > 0 && started.elapsed().as_secs_f64() >= ROOF_BUDGET_S) {
             break;
         }
         laid_now += 1;

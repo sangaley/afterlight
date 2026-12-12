@@ -184,6 +184,48 @@ fn open_build_tab(
 /// components they carry, and how many of the placed ones are hidden. Every
 /// placed entity under a moving ship costs transform work each frame,
 /// shown or not.
+#[derive(Resource, Default)]
+struct UnparentTrace {
+    rows: std::collections::HashMap<String, (usize, usize)>,
+    last: f32,
+}
+
+fn unparent_seen(
+    discard: On<bevy::ecs::lifecycle::Discard, ChildOf>,
+    me: Query<(&ChildOf, Option<&Name>, Option<&Sprite>, Has<crate::components::HullSegment>, Has<crate::components::Module>, Has<Mesh2d>)>,
+    parents: Query<(&Children, Option<&Name>, Has<crate::components::Ship>, Has<AiShip>)>,
+    assets: Res<AssetServer>,
+    mut trace: ResMut<UnparentTrace>,
+) {
+    let Ok((of, name, sprite, hull, module, mesh)) = me.get(discard.entity) else { return };
+    let Ok((children, pname, ship, ai)) = parents.get(of.parent()) else { return };
+    let len = children.len();
+    if len < 200 {
+        return;
+    }
+    let at = children.iter().rposition(|c| c == discard.entity).unwrap_or(0);
+    let what = if let Some(n) = name { n.to_string() } else if hull { "hull".into() } else if module { "module".into() } else if mesh { "mesh".into() } else {
+        sprite.and_then(|s| assets.get_path(s.image.id())).map_or_else(|| "(other)".to_string(), |p| p.to_string())
+    };
+    let parent = if ship { "PLAYER".to_string() } else if ai { "ai".into() } else { pname.map_or_else(|| "?".to_string(), |n| n.to_string()) };
+    let row = trace.rows.entry(format!("{what} <- {parent} (len~{})", (len / 500) * 500)).or_default();
+    row.0 += 1;
+    row.1 += len - at;
+}
+
+fn unparent_report(time: Res<Time<Real>>, mut trace: ResMut<UnparentTrace>) {
+    let now = time.elapsed_secs();
+    if now - trace.last < 10.0 || trace.rows.is_empty() {
+        return;
+    }
+    trace.last = now;
+    let mut rows: Vec<_> = trace.rows.drain().collect();
+    rows.sort_by_key(|(_, (_, cost))| std::cmp::Reverse(*cost));
+    for (k, (n, cost)) in rows.iter().take(12) {
+        info!("UNPARENT {cost:>10} steps {n:>6}x {k}");
+    }
+}
+
 fn orphan_trace(world: &mut World) {
     use crate::vfx::ship_roof::{AiRoofTile, Edge, RoofFrame, RoofTile};
     use crate::components::{HullSegment, Module};
@@ -608,6 +650,14 @@ impl Plugin for DemoPlugin {
         // entity that does not exist" warnings), by what they are.
         if std::env::var_os("AFTERLIGHT_ORPHAN_TRACE").is_some() {
             app.add_systems(Last, orphan_trace);
+        }
+        // AFTERLIGHT_UNPARENT_TRACE=1: what leaves big child lists, and what
+        // it costs Bevy to take each one out (it searches the list from the
+        // back and shifts the rest down).
+        if std::env::var_os("AFTERLIGHT_UNPARENT_TRACE").is_some() {
+            app.init_resource::<UnparentTrace>()
+                .add_observer(unparent_seen)
+                .add_systems(Last, unparent_report);
         }
         if std::env::var("AFTERLIGHT_CENSUS").ok().as_deref() == Some("1") {
             app.add_systems(Update, (census, archetype_census));
