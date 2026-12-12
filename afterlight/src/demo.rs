@@ -822,7 +822,83 @@ impl Plugin for DemoPlugin {
         // galaxy is rolled fresh each run, so ids don't carry over), or
         // "haunt" (the Shepherd's system). With ":fleet", then park 12 km
         // off one of its fleets (the arrival berth is kept clear of them).
-        if let Ok(spec) = std::env::var("AFTERLIGHT_START_SYSTEM") {
+        // AFTERLIGHT_START_SYSTEM=drifter[:planet|:star|:drift] -- a blind jump
+        // to the nearest thing between the stars (celestial::open_space) the
+        // drive reaches, of that kind if one is given, then park within
+        // spotting range of what came out there.
+        let drifter_spec = std::env::var("AFTERLIGHT_START_SYSTEM").ok().filter(|s| s.starts_with("drifter"));
+        if let Some(spec) = drifter_spec {
+            use crate::celestial::open_space::DrifterKind;
+            let kind = match spec.split_once(':').map(|(_, k)| k) {
+                Some("planet") => Some(DrifterKind::RoguePlanet),
+                Some("star") => Some(DrifterKind::LoneStar),
+                Some("drift") => Some(DrifterKind::Drift),
+                _ => None,
+            };
+            app.add_systems(
+                Update,
+                (move |time: Res<Time<Real>>,
+                  mut stage: Local<u8>,
+                  mut since: Local<f32>,
+                  galaxy: Res<crate::celestial::resources::GalaxyMap>,
+                  streaming: Res<crate::celestial::resources::SystemStreamingManager>,
+                  mut jumps: MessageWriter<crate::celestial::events::WarpJumpStarted>,
+                  drifting: Query<
+                      (&Transform, &crate::celestial::open_space::Drifting, Option<&crate::celestial::components::CelestialBody>),
+                      Without<crate::components::Ship>,
+                  >,
+                  mut ship: Query<(&mut Transform, &mut crate::components::Velocity), With<crate::components::Ship>>| {
+                    *since += time.delta_secs();
+                    match *stage {
+                        0 if *since >= 3.0 && !galaxy.systems.is_empty() => {
+                            let reach = crate::celestial::warp::drive_reach(0, &galaxy) * 0.9;
+                            let from = streaming.current_galaxy_pos;
+                            let Some(d) = crate::celestial::open_space::drifters_of(&galaxy)
+                                .into_iter()
+                                .filter(|d| d.galaxy.distance(from) <= reach && kind.is_none_or(|k| d.kind == k))
+                                .min_by(|a, b| a.galaxy.distance(from).total_cmp(&b.galaxy.distance(from)))
+                            else {
+                                warn!("AFTERLIGHT_START_SYSTEM=drifter: nothing in reach");
+                                *stage = 9;
+                                return;
+                            };
+                            info!("AFTERLIGHT_START_SYSTEM: blind jump toward {} ({:?})", d.name(), d.kind);
+                            // Off it a little: as a blind jump would land.
+                            let point = d.galaxy + Vec2::new(90_000.0, -60_000.0);
+                            jumps.write(crate::celestial::events::WarpJumpStarted {
+                                target: crate::celestial::resources::GalaxyWarpTarget::BlindPoint(point),
+                            });
+                            *stage = 1;
+                            *since = 0.0;
+                        }
+                        1 if *since >= 3.0 && streaming.loaded_system.is_none() => {
+                            let Some((tf, ..)) = drifting.iter().next() else {
+                                if *since > 15.0 {
+                                    warn!("AFTERLIGHT_START_SYSTEM=drifter: nothing came out");
+                                    *stage = 9;
+                                }
+                                return;
+                            };
+                            let at = tf.translation.truncate();
+                            if let Ok((mut stf, mut v)) = ship.single_mut() {
+                                // Off its surface, for a planet or a star.
+                                let surface = drifting.iter().next().and_then(|(_, _, b)| b.map(|b| b.radius)).unwrap_or(0.0);
+                                // Close enough to a body to see it; amid a drift's rocks.
+                                let gap = if surface > 0.0 { surface + 1_500.0 } else { 9_000.0 };
+                                let park = at + (stf.translation.truncate() - at).normalize_or(Vec2::X) * gap;
+                                stf.translation.x = park.x;
+                                stf.translation.y = park.y;
+                                v.0 = Vec2::ZERO;
+                                info!("AFTERLIGHT_START_SYSTEM: parked 9 km off it");
+                            }
+                            *stage = 9;
+                        }
+                        _ => {}
+                    }
+                })
+                .run_if(in_state(crate::states::GameState::Exploring)),
+            );
+        } else if let Ok(spec) = std::env::var("AFTERLIGHT_START_SYSTEM") {
             let (place, to_fleet) = match spec.split_once(':') {
                 Some((p, rest)) => (p.to_string(), rest.to_string()),
                 None => (spec.clone(), String::new()),
@@ -878,15 +954,22 @@ impl Plugin for DemoPlugin {
                                 *since = 0.0;
                             }
                             1 if *since >= 2.0 && streaming.loaded_system == Some(id) => {
-                                *stage = 2;
                                 let alive = |f: &crate::ai_ship::fleet::SimFleet| {
                                     sim.ships.iter().any(|s| s.fleet == f.id && s.behavior != crate::ai_ship::components::SimBehavior::Dead)
                                 };
-                                let fleets: Vec<_> = sim.fleets.iter().filter(|f| f.system_id == id && alive(f)).collect();
+                                // One out on an order, if any is yet (ai_ship::orders).
+                                let all: Vec<_> = sim.fleets.iter().filter(|f| f.system_id == id && alive(f)).collect();
+                                let ordered: Vec<_> = all.iter().copied().filter(|f| f.order.is_some()).collect();
+                                let fleets = if ordered.is_empty() { all } else { ordered };
                                 let Some(fleet) = fleets.get((time.elapsed_secs() * 1000.0) as usize % fleets.len().max(1)) else {
-                                    warn!("AFTERLIGHT_START_SYSTEM: system {id} has no fleets");
+                                    // The system is given its fleets a moment after it loads.
+                                    if *since > 15.0 {
+                                        warn!("AFTERLIGHT_START_SYSTEM: system {id} has no fleets");
+                                        *stage = 2;
+                                    }
                                     return;
                                 };
+                                *stage = 2;
                                 if let Ok((mut tf, mut v, _)) = ship.single_mut() {
                                     let at = fleet.position + Vec2::new(12_000.0, 0.0);
                                     tf.translation.x = at.x;

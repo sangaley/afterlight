@@ -646,6 +646,16 @@ pub struct WorldSimulation {
     pub stock: Vec<(usize, crate::resources::ItemType, f32)>,
     /// A save was just loaded: its stock is to go back on the shelves.
     pub stock_loaded: bool,
+    /// Hulls lost off screen in a running system since the border war last
+    /// looked (celestial::territory::clashes_move_borders): not saved.
+    pub clashes: Vec<super::fleet::Loss>,
+    /// Hulls lost off screen in the system you are in, for wreck sites
+    /// (ai_ship::orders::lay_wreck_sites): not saved.
+    pub fallen: Vec<super::fleet::Loss>,
+    /// Seconds to the next round of fleet orders (ai_ship::orders).
+    pub order_clock: f32,
+    /// Seconds to the next `ORDER census` line.
+    pub order_census: f32,
     next_bounty_id: u32,
     next_ship_id: u32,
     next_fleet_id: u32,
@@ -670,6 +680,10 @@ impl Default for WorldSimulation {
             released: Vec::new(),
             stock: Vec::new(),
             stock_loaded: false,
+            clashes: Vec::new(),
+            fallen: Vec::new(),
+            order_clock: 0.0,
+            order_census: super::orders::CENSUS_S,
             next_bounty_id: 1,
             next_ship_id: 1,
             next_fleet_id: 1,

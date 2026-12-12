@@ -265,7 +265,7 @@ pub fn ai_ship_movement_system(
     field: Res<super::awareness::Battlefield>,
     mind: Res<super::awareness::Mind>,
     minds: Query<&super::awareness::Awareness>,
-    trading: Res<super::traffic::TradingFleets>,
+    (trading, ordered): (Res<super::traffic::TradingFleets>, Res<super::orders::OrderedFleets>),
     blocks: super::Blocks,
     // The star, the planets and the stations, for a way round them.
     nav_bodies: Option<Res<super::nav::NavBodies>>,
@@ -416,7 +416,13 @@ pub fn ai_ship_movement_system(
         // In formation, the leader holds back so its escorts can keep up,
         // and an escort out of place hurries to its slot.
         let to_slot = nav.destination.map_or(0.0, |d| d.distance(transform.translation.truncate()));
+        let on_orders = member.is_some_and(|m| ordered.0.contains(&m.fleet));
         let behavior_mult = match (member, behavior) {
+            // Out on an order (ai_ship::orders): somewhere to be, and the
+            // escorts keep up with it.
+            (Some(m), AiShipBehavior::Patrolling) if on_orders && m.leader => 0.8,
+            (Some(_), AiShipBehavior::Patrolling) if on_orders && to_slot > 1_500.0 => 1.15,
+            (Some(_), AiShipBehavior::Patrolling) if on_orders => 1.0,
             (Some(m), AiShipBehavior::Patrolling) if m.leader => behavior_mult * 0.75,
             // An escort keeps up with you: you fly at full speed, it doesn't
             // dawdle at patrol pace.

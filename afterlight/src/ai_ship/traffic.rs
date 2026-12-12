@@ -1100,6 +1100,7 @@ pub fn promote_trader_leaders(
     time: Res<Time>,
     mut next: Local<f32>,
     trading: Res<TradingFleets>,
+    ordered: Res<super::orders::OrderedFleets>,
     mut members: Query<(&mut super::fleet::FleetMember, &AiShipState)>,
 ) {
     let now = time.elapsed_secs();
@@ -1110,7 +1111,7 @@ pub fn promote_trader_leaders(
     let mut led: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut best: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
     for (m, state) in members.iter() {
-        if state.is_destroyed || !trading.0.contains(&m.fleet) {
+        if state.is_destroyed || !(trading.0.contains(&m.fleet) || ordered.0.contains(&m.fleet)) {
             continue;
         }
         if m.leader {

@@ -367,6 +367,7 @@ fn collect_save_data(
             heard: Some(s.heard.clone()),
         }).collect(),
         uncharted_galaxy_pos: streaming.loaded_system.is_none().then_some(streaming.current_galaxy_pos),
+        drifters_found: Vec::new(), // filled in by handle_save_request
         fuel: Some(fuel.current_fuel),
         drive: fuel.drive,
         contracts: contracts.clone(),
@@ -441,9 +442,13 @@ fn handle_save_request(
     current_state: Res<State<GameState>>,
     pre_pause: Res<PrePauseState>,
     player_ship: PlayerShipParts,
-    story: (Option<Res<crate::narrative::CascadeState>>, Option<Res<crate::world::raft_life::HavenRoster>>),
+    story: (
+        Option<Res<crate::narrative::CascadeState>>,
+        Option<Res<crate::world::raft_life::HavenRoster>>,
+        Option<Res<crate::celestial::open_space::OpenSpace>>,
+    ),
 ) {
-    let (cascade, haven) = story;
+    let (cascade, haven, open_space) = story;
     let (world_state, galaxy_map, streaming, drifting_dead, looted, fuel, contracts, reputation, standing, sim, faction_stations, war, people, work, spawned) = &world_galaxy;
     for event in save_events.read() {
         let Some(ship_parts) = player_ship.collect() else {
@@ -486,6 +491,7 @@ fn handle_save_request(
 
         save_data.slot_info.cascade = cascade.as_ref().map_or(0.0, |c| c.level);
         save_data.haven_berths = haven.as_ref().and_then(|h| h.berths.clone()).unwrap_or_default();
+        save_data.drifters_found = open_space.as_ref().map(|o| o.found.iter().copied().collect()).unwrap_or_default();
 
         // Tier 3 customization is saved via customization_params field
         // (populated when ModuleCustomization query is added in a future refactor)
@@ -812,6 +818,8 @@ fn rebuild_entities_from_save(
         // and an in-game load kept this session's, so either way the planets
         // came back somewhere other than where the save left them.
         galaxy.galaxy_time = save.galaxy_time;
+        // What you had spotted between the stars (celestial::open_space).
+        commands.insert_resource(crate::celestial::open_space::SpottedOnLoad(save.drifters_found.clone()));
         if let Some(cur) = streaming.loaded_system {
             let now = time.elapsed_secs_f64();
             if let Some(info) = crate::celestial::galaxy::load_system(

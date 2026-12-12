@@ -1844,6 +1844,9 @@ pub struct SaveData {
     /// Haven. None on older saves, which then load into `current_system_id`.
     #[serde(default)]
     pub uncharted_galaxy_pos: Option<Vec2>,
+    /// What you have spotted between the stars (celestial::open_space), by id.
+    #[serde(default)]
+    pub drifters_found: Vec<u32>,
     /// Fuel in the tank. None on saves made before it was kept; those load
     /// with a full tank, which is what loading one from the menu always gave.
     #[serde(default)]
@@ -1918,6 +1921,7 @@ impl Default for SaveData {
             galaxy_systems: Vec::new(),
             drifting_dead: Vec::new(),
             uncharted_galaxy_pos: None,
+            drifters_found: Vec::new(),
             fuel: None,
             drive: 0,
             contracts: crate::contracts::ContractState::default(),

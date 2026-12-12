@@ -357,6 +357,76 @@ pub fn spawn_star_system(
     }
 }
 
+/// A planet with no star (celestial::open_space): thrown out of its system,
+/// cold, and darker than the same world would be under a sun. Spawned at the
+/// origin for the caller to move; returns it and its radius.
+pub fn spawn_lone_planet(commands: &mut Commands, asset_server: &AssetServer, rng: &mut impl Rng, name: String, system_id: u32) -> (Entity, f32) {
+    const COLD: [PlanetType; 5] = [PlanetType::Ice, PlanetType::Barren, PlanetType::Shattered, PlanetType::IceGiant, PlanetType::Rocky];
+    let planet_type = COLD[rng.gen_range(0..COLD.len())];
+    let (r_min, r_max) = planet_type.radius_range();
+    let (m_min, m_max) = planet_type.mass_range();
+    let radius = rng.gen_range(r_min..r_max);
+    let mass = rng.gen_range(m_min..m_max);
+    let sprite = planet_sprite_path(planet_type, rng);
+    let lit = vary(planet_type.tint(), rng).to_srgba();
+    let color = Color::srgb(lit.red * 0.55, lit.green * 0.55, lit.blue * 0.6);
+    let spin = std::f32::consts::TAU / rng.gen_range(90.0f32..240.0) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
+    let e = commands
+        .spawn((
+            (
+                Sprite { image: asset_server.load(sprite), color, custom_size: Some(Vec2::splat(radius * 2.0)), ..default() },
+                Transform::from_xyz(0.0, 0.0, -0.9),
+            ),
+            CelestialBody { body_type: CelestialBodyType::Planet, mass, radius, name },
+            PlanetSpin { rate: spin },
+            Planet { planet_type, has_atmosphere: false, has_rings: false, resource_richness: rng.gen_range(0.3..1.0) },
+            GravityWell {
+                strength: planet_type.surface_gravity() * radius * radius,
+                influence_radius: radius * 5.0,
+                falloff: GravityFalloff::InverseSquare,
+            },
+            StarSystemMember { system_id },
+        ))
+        .id();
+    (e, radius)
+}
+
+/// A dim red star with nothing round it (celestial::open_space): smaller and
+/// fainter than any system's, a weaker pull, and it never flares. Spawned at
+/// the origin for the caller to move; returns it and its radius.
+pub fn spawn_lone_star(commands: &mut Commands, textures: &CelestialTextures, rng: &mut impl Rng, name: String, system_id: u32) -> (Entity, f32) {
+    let class = StarSizeClass::Dwarf;
+    let radius = class.radius() * rng.gen_range(0.45..0.75);
+    let warmth = rng.gen_range(0.0..1.0);
+    let color = Color::srgb(0.85 + 0.1 * warmth, 0.30 + 0.15 * warmth, 0.18);
+    let e = commands
+        .spawn((
+            (
+                Sprite { image: textures.solid.clone(), color, custom_size: Some(Vec2::splat(radius * 2.0)), ..default() },
+                Transform::from_xyz(0.0, 0.0, -1.0),
+            ),
+            CelestialBody { body_type: CelestialBodyType::Star, mass: class.mass() * 0.4, radius, name },
+            Star {
+                luminosity: class.radiation_multiplier() * 0.3,
+                radiation_output: class.radiation_multiplier() * 3.0,
+                size_class: class,
+                flare_buildup: 0.0,
+                // Past what a flare ever builds to: it doesn't.
+                flare_threshold: 10.0,
+                is_dying: false,
+                death_timer: 10.0,
+            },
+            GravityWell {
+                strength: class.surface_gravity() * 0.7 * radius * radius,
+                influence_radius: radius * 4.0,
+                falloff: GravityFalloff::InverseSquare,
+            },
+            StarSystemMember { system_id },
+        ))
+        .id();
+    (e, radius)
+}
+
 /// Real rock sprites (Kenney "Space Shooter Redux", CC0 — see
 /// assets/sprites/celestial/CREDITS.txt). Picked independent of world size —
 /// custom_size scales whatever image lands here to the rolled asteroid size,

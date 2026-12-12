@@ -290,6 +290,9 @@ mod talk_tests {
         for n in crate::celestial::galaxy::nearest_neighbors(&galaxy, here, 3) {
             crate::ai_ship::simulation::ensure_system_population(&mut sim, &galaxy, n);
         }
+        for s in galaxy.systems.iter().filter(|s| s.faction.is_some()) {
+            crate::ai_ship::simulation::ensure_system_population(&mut sim, &galaxy, s.id);
+        }
         let war = crate::celestial::territory::BorderWar::default();
         let world = crate::diplomacy::jobs::World { sim: &sim, galaxy: &galaxy, war: &war, here };
         let mut rng = rand::thread_rng();

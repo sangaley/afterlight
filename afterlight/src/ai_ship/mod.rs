@@ -24,6 +24,8 @@ pub mod fleet;
 pub mod standing_spawns;
 pub mod preview;
 pub mod nav;
+pub mod orders;
+pub mod wreck_sites;
 
 use bevy::prelude::*;
 
@@ -103,6 +105,9 @@ impl Plugin for AiShipPlugin {
                 simulation::fly_departures,
                 simulation::show_jump_flashes,
                 traffic::promote_trader_leaders.after(traffic::run_traffic),
+                orders::fly_orders,
+                wreck_sites::lay_wreck_sites,
+                wreck_sites::still_battle_hulks,
             )
                 .run_if(in_state(crate::states::GameState::Exploring)),
         );
@@ -113,6 +118,8 @@ impl Plugin for AiShipPlugin {
             .init_resource::<tractor::PlayerDrive>()
             .init_resource::<ecm::Ecm>()
             .init_resource::<traffic::TradingFleets>()
+            .init_resource::<orders::OrderedFleets>()
+            .init_resource::<wreck_sites::WreckSites>()
             .init_resource::<nav::NavBodies>()
             .register_required_components::<AiShip, awareness::Awareness>()
             .init_resource::<scavenger::ScavengerWaves>()

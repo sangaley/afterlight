@@ -65,6 +65,12 @@ pub struct SimFleet {
     /// gets there, or as soon as nobody can see it.
     #[serde(default)]
     pub depart: Option<Vec2>,
+    /// What it is out doing (ai_ship::orders): ordinary fighting fleets only.
+    #[serde(default)]
+    pub order: Option<super::orders::Order>,
+    /// Distance flown off screen since the last `ORDER census` (not saved).
+    #[serde(skip)]
+    pub flown: f32,
 }
 
 /// Where a trader is on its rounds.
@@ -132,6 +138,8 @@ impl SimFleet {
             mission: Mission::None,
             trade: None,
             depart: None,
+            order: None,
+            flown: 0.0,
         }
     }
 
@@ -534,6 +542,9 @@ const BATTLE_SECONDS: f32 = 90.0;
 const BATTLE_RANGE: f32 = 2_500.0;
 /// How far a trading faction's ally comes from to defend it.
 const ALLY_RANGE: f32 = 20_000.0;
+/// Size of the cells sides are sorted into to find who is near whom: wider
+/// than any two formations and the battle range together.
+const BATTLE_CELL: f32 = 20_000.0;
 
 /// One side in an off-screen fight: a fleet's living, off-screen members, or
 /// a ship that flies alone.
@@ -556,7 +567,18 @@ struct Side {
 /// Sovereign's battle group is gone in a tick or two; two even patrols wear
 /// each other down over a minute and a half. It used to be a coin flip
 /// between any two ships within 500 units, whatever their size.
-pub fn resolve_battles(ships: &mut [SimulatedShip], active: impl Fn(u32) -> bool, dt: f32) {
+/// A hull lost in an off-screen fight: where, whose, and to whom.
+#[derive(Clone, Copy, Debug)]
+pub struct Loss {
+    pub system: u32,
+    pub at: Vec2,
+    pub faction: AiShipType,
+    pub class: Option<&'static str>,
+    pub by: AiShipType,
+}
+
+pub fn resolve_battles(ships: &mut [SimulatedShip], active: impl Fn(u32) -> bool, dt: f32) -> Vec<Loss> {
+    let mut losses: Vec<Loss> = Vec::new();
     let mut sides: Vec<Side> = Vec::new();
     let mut by_fleet: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for (i, s) in ships.iter().enumerate() {
@@ -580,20 +602,35 @@ pub fn resolve_battles(ships: &mut [SimulatedShip], active: impl Fn(u32) -> bool
         side.spread = side.members.iter().map(|&i| ships[i].position.distance(side.center)).fold(0.0, f32::max);
     }
 
-    // Who fights whom this tick.
+    // Who fights whom this tick. Only sides in the same system and the same
+    // or the next cell can be near enough, so only those are compared: the
+    // war-torn galaxy has hundreds of sides, and every pair of them was.
+    let cell_of = |at: Vec2| ((at.x / BATTLE_CELL).floor() as i32, (at.y / BATTLE_CELL).floor() as i32);
+    let mut cells: std::collections::HashMap<(u32, i32, i32), Vec<usize>> = std::collections::HashMap::new();
+    for (k, side) in sides.iter().enumerate() {
+        let (x, y) = cell_of(side.center);
+        cells.entry((side.system, x, y)).or_default().push(k);
+    }
     let mut fights: Vec<(usize, usize)> = Vec::new();
     for a in 0..sides.len() {
-        for b in (a + 1)..sides.len() {
-            if sides[a].system != sides[b].system || !super::components::factions_hostile(sides[a].faction, sides[b].faction) {
-                continue;
+        let (x, y) = cell_of(sides[a].center);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(near) = cells.get(&(sides[a].system, x + dx, y + dy)) else { continue };
+                for &b in near.iter().filter(|&&b| b > a) {
+                    if !super::components::factions_hostile(sides[a].faction, sides[b].faction) {
+                        continue;
+                    }
+                    let reach = BATTLE_RANGE + sides[a].spread + sides[b].spread;
+                    if sides[a].center.distance(sides[b].center) > reach {
+                        continue;
+                    }
+                    fights.push((a, b));
+                }
             }
-            let reach = BATTLE_RANGE + sides[a].spread + sides[b].spread;
-            if sides[a].center.distance(sides[b].center) > reach {
-                continue;
-            }
-            fights.push((a, b));
         }
     }
+    fights.sort_unstable();
     // A trading faction's ally comes to its aid from further out: any of its
     // groups within ALLY_RANGE of a trader under attack joins the fight
     // against the attacker. ("Allied will go to fully help them.")
@@ -632,6 +669,7 @@ pub fn resolve_battles(ships: &mut [SimulatedShip], active: impl Fn(u32) -> bool
 
     for (k, side) in sides.iter().enumerate() {
         let Some(opponent) = foe[k] else { continue };
+        let by = ships[opponent].faction;
         let mut damage = incoming[k];
         let mut order = side.members.clone();
         order.sort_by_key(|&i| super::spawner::design_blocks(ships[i].faction, ships[i].class));
@@ -651,9 +689,11 @@ pub fn resolve_battles(ships: &mut [SimulatedShip], active: impl Fn(u32) -> bool
             if ship.health <= 0.0 {
                 ship.health = 0.0;
                 ship.behavior = SimBehavior::Dead;
+                losses.push(Loss { system: ship.system_id, at: ship.position, faction: ship.faction, class: ship.class, by });
             }
         }
     }
+    losses
 }
 
 #[cfg(test)]
