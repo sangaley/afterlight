@@ -194,6 +194,8 @@ pub struct Run {
     pub lane_half: f32,
     /// How far the ship reaches, for the way round the station.
     pub ship_radius: f32,
+    /// Planets to keep clear of on the way in (centre, radius).
+    pub avoid: Vec<(Vec2, f32)>,
     pub short: bool,
     /// How far the walkway is out, 0-1; the main engines' throttle shown.
     pub walk: f32,
@@ -241,6 +243,7 @@ impl Run {
             lane: b.lane,
             lane_half: b.lane_half,
             ship_radius,
+            avoid: Vec::new(),
             short,
             walk: 0.0,
             throttle: 0.0,
@@ -283,7 +286,7 @@ impl Run {
                         self.to(Leg::Hold);
                         self.note = Some(("holding at the gate  -  turning about".into(), "hands off  -  F skips"));
                     } else {
-                        self.path = transit_path(self.pos, self.gate(), self.lane, self.station_pos, self.extent, self.ship_radius);
+                        self.path = transit_path(self.pos, self.gate(), self.lane, self.station_pos, self.extent, self.ship_radius, &self.avoid);
                         self.lut = path_lengths(&self.path);
                         self.s = 0.0;
                         self.speed = 0.0;
@@ -504,6 +507,8 @@ fn turn(angle: &mut f32, omega: &mut f32, target: f32, dt: f32, h: &Handling) ->
 const ROUND_CLEAR: f32 = 3_000.0;
 /// Out past the gate, where the way in turns onto the lane.
 const OUTSIDE: f32 = 7_000.0;
+/// Room the way in keeps from a planet's surface, past the ship's own reach.
+pub const PLANET_ROOM: f32 = 1_500.0;
 
 /// The way to the gate at `gate` (out along the lane from the berth) for a
 /// station at `station` reaching `extent` from its centre, flown by a ship
@@ -516,7 +521,7 @@ const OUTSIDE: f32 = 7_000.0;
 /// way goes round it: off on a tangent, along the circle, and away on a
 /// tangent to a point out past the gate, then in. Started inside the circle,
 /// it first backs straight out.
-pub fn transit_path(from: Vec2, gate: Vec2, lane: Vec2, station: Vec2, extent: f32, ship_radius: f32) -> Vec<Vec2> {
+pub fn transit_path(from: Vec2, gate: Vec2, lane: Vec2, station: Vec2, extent: f32, ship_radius: f32, avoid: &[(Vec2, f32)]) -> Vec<Vec2> {
     let r = extent + ship_radius + ROUND_CLEAR;
     // Out past the gate on the lane, and outside the circle.
     let mut outside = gate + lane * OUTSIDE;
@@ -528,10 +533,27 @@ pub fn transit_path(from: Vec2, gate: Vec2, lane: Vec2, station: Vec2, extent: f
         outside = gate + lane * t.max(OUTSIDE);
     }
     let mut points = vec![from];
-    // Inside the circle: straight out first, the way it is from the middle.
+    // Inside the circle: straight out first, the way it is from the middle;
+    // but not toward a planet (a starport's world is just beyond it): turned
+    // aside, a step at a time, until going out doesn't bring it nearer one.
     let mut start = from;
     if from.distance(station) < r {
-        start = station + (from - station).normalize_or(Vec2::X) * r;
+        let gap = |p: Vec2| avoid.iter().map(|(c, rb)| p.distance(*c) - rb).fold(f32::MAX, f32::min);
+        let out = (from - station).normalize_or(Vec2::X);
+        let room = gap(from).min(ship_radius + PLANET_ROOM);
+        start = station + out * r;
+        'turn: for step in 1..=8 {
+            if gap(start) >= room {
+                break;
+            }
+            for sign in [1.0, -1.0] {
+                let tried = station + Vec2::from_angle(out.to_angle() + sign * step as f32 * 15f32.to_radians()) * r;
+                if gap(tried) >= room {
+                    start = tried;
+                    break 'turn;
+                }
+            }
+        }
         points.push(start);
     }
     let blocked = segment_distance(station, start, outside) < r - 1.0;
@@ -545,12 +567,20 @@ pub fn transit_path(from: Vec2, gate: Vec2, lane: Vec2, station: Vec2, extent: f
         // clockwise the other way. The shorter way round.
         let ccw = ((phi_q - alpha_q) - (phi_s + alpha_s)).rem_euclid(tau);
         let cw = ((phi_s - alpha_s) - (phi_q + alpha_q)).rem_euclid(tau);
-        let (a0, span) = if ccw <= cw { (phi_s + alpha_s, ccw) } else { (phi_s - alpha_s, -cw) };
-        let steps = ((span.abs() / 6.0_f32.to_radians()).ceil() as usize).max(1);
-        for i in 0..=steps {
-            let a = a0 + span * i as f32 / steps as f32;
-            points.push(station + Vec2::from_angle(a) * r);
-        }
+        let arc = |a0: f32, span: f32| -> Vec<Vec2> {
+            let steps = ((span.abs() / 6.0_f32.to_radians()).ceil() as usize).max(1);
+            (0..=steps).map(|i| station + Vec2::from_angle(a0 + span * i as f32 / steps as f32) * r).collect()
+        };
+        // A planet beside the station (a starport sits just off its world):
+        // the way round on the side away from it, even if it's the longer.
+        let clearance = |pts: &[Vec2]| -> f32 {
+            avoid.iter().flat_map(|(c, rb)| pts.iter().map(move |p| p.distance(*c) - rb)).fold(f32::MAX, f32::min)
+        };
+        let short = if ccw <= cw { arc(phi_s + alpha_s, ccw) } else { arc(phi_s - alpha_s, -cw) };
+        let long = if ccw <= cw { arc(phi_s - alpha_s, -cw) } else { arc(phi_s + alpha_s, ccw) };
+        let room = ship_radius + PLANET_ROOM;
+        let pick = if clearance(&short) >= room || clearance(&long) <= clearance(&short) { short } else { long };
+        points.extend(pick);
     }
     // Away to the point out past the gate and in along the lane: a cubic
     // that leaves the way it was going and comes in heading west.
@@ -607,12 +637,14 @@ pub fn begin_docking_at(
     from_angle: f32,
     ship_radius: f32,
     note: String,
+    avoid: &[(Vec2, f32)],
 ) -> bool {
     if style(settings) == 2 || docking.busy() {
         return false;
     }
     let mut run = Run::new(usize::MAX, Leg::Brake, from, from_angle, station_pos, extent, berth, ship_radius, style(settings) == 1);
     run.anchor = Some(anchor);
+    run.avoid = avoid.to_vec();
     run.origin = station_pos;
     run.name = name;
     run.note = Some((note, "hands off  -  F skips"));
@@ -627,9 +659,14 @@ pub fn begin_docking_at(
 pub fn starport_lane_clear(from: Vec2, station_pos: Vec2, berth: &super::berths::Berth, extent: f32, ship_radius: f32, planets: &[(Vec2, f32)]) -> bool {
     let at = station_pos + berth.park;
     let gate = at + berth.lane * GATE;
-    let mut points = transit_path(from, gate, berth.lane, station_pos, extent, ship_radius);
+    let mut points = transit_path(from, gate, berth.lane, station_pos, extent, ship_radius, planets);
     points.extend((0..=24).map(|i| at.lerp(gate + berth.lane * 7_000.0, i as f32 / 24.0)));
-    planets.iter().all(|(c, r)| points.iter().all(|p| p.distance(*c) > r + ship_radius + 1_500.0))
+    // Never nearer a planet than room for the ship; or, started nearer than
+    // that (the jump drops you in the lane, and a starport's world is just
+    // off it), never nearer than it started.
+    let gap = |p: &Vec2| planets.iter().map(|(c, r)| p.distance(*c) - r).fold(f32::MAX, f32::min);
+    let room = (ship_radius + PLANET_ROOM).min(gap(&from) - 500.0);
+    points.iter().all(|p| gap(p) > room)
 }
 
 /// Start docking at `berth` of the system station `station`. False if it's
@@ -990,7 +1027,7 @@ mod tests {
         let settings = crate::ui::menu_buttons::GameSettings::default();
         let from = station + Vec2::new(30_000.0, 8_000.0);
         let east = crate::world::berths::east_lane(tip, 1_200.0);
-        assert!(begin_docking_at(&mut docking, &settings, Entity::PLACEHOLDER, "Port".into(), station, &east, 22_000.0, from, 0.0, 1_200.0, String::new()));
+        assert!(begin_docking_at(&mut docking, &settings, Entity::PLACEHOLDER, "Port".into(), station, &east, 22_000.0, from, 0.0, 1_200.0, String::new(), &[]));
         let mut run = docking.run.clone().unwrap();
         assert_eq!(run.origin, station);
         run.started = true;
@@ -1110,7 +1147,7 @@ mod tests {
     #[test]
     fn the_way_to_the_gate_arrives_along_the_lane() {
         let gate = Vec2::new(29_000.0, 0.0);
-        let p = transit_path(Vec2::new(60_000.0, 9_000.0), gate, Vec2::X, Vec2::ZERO, 15_000.0, 1_000.0);
+        let p = transit_path(Vec2::new(60_000.0, 9_000.0), gate, Vec2::X, Vec2::ZERO, 15_000.0, 1_000.0, &[]);
         assert_eq!(*p.last().unwrap(), gate);
         // Heading in toward the station at the end.
         let n = p.len();
@@ -1128,7 +1165,7 @@ mod tests {
         for ring in [extent * 0.6, extent + 2_000.0, 30_000.0, 90_000.0] {
             for i in 0..48 {
                 let from = station + Vec2::from_angle(std::f32::consts::TAU * i as f32 / 48.0) * ring;
-                let p = transit_path(from, gate, Vec2::X, station, extent, ship);
+                let p = transit_path(from, gate, Vec2::X, station, extent, ship, &[]);
                 assert_eq!(*p.last().unwrap(), gate);
                 for w in p.windows(2) {
                     assert!(w[0].distance(w[1]) <= 1_000.5, "a step of {:.0}", w[0].distance(w[1]));
@@ -1154,9 +1191,9 @@ mod tests {
     #[test]
     fn the_way_round_is_the_short_way() {
         let gate = Vec2::new(29_000.0, 0.0);
-        let north = transit_path(Vec2::new(-30_000.0, 8_000.0), gate, Vec2::X, Vec2::ZERO, 15_000.0, 1_000.0);
+        let north = transit_path(Vec2::new(-30_000.0, 8_000.0), gate, Vec2::X, Vec2::ZERO, 15_000.0, 1_000.0, &[]);
         assert!(north.iter().all(|p| p.y > -1_000.0 || p.x > 15_000.0), "north-west went under");
-        let south = transit_path(Vec2::new(-30_000.0, -8_000.0), gate, Vec2::X, Vec2::ZERO, 15_000.0, 1_000.0);
+        let south = transit_path(Vec2::new(-30_000.0, -8_000.0), gate, Vec2::X, Vec2::ZERO, 15_000.0, 1_000.0, &[]);
         assert!(south.iter().all(|p| p.y < 1_000.0 || p.x > 15_000.0), "south-west went over");
     }
 
@@ -1207,6 +1244,43 @@ mod tests {
             assert!((run.pos - park).dot(lane) >= GATE, "didn't leave along {lane}");
             assert!((run.pos - park).perp_dot(lane).abs() < 1.0, "strayed off the lane");
         }
+    }
+
+    /// A starport just off its planet (6 km of clear water, as built): the
+    /// way in from anywhere round it goes round the far side, never through
+    /// the planet, and the lane is judged clear, so it's flown in, not
+    /// docked at once.
+    #[test]
+    fn a_starport_by_its_planet_is_flown_round_the_far_side() {
+        let (extent, ring, ship) = (18_000.0, 26_000.0, 3_000.0);
+        let planet = (Vec2::new(-(extent + 6_000.0 + 40_000.0), 0.0), 40_000.0);
+        let east = crate::world::berths::east_lane(14_000.0, ship);
+        let mut flown = 0;
+        for i in 0..36 {
+            let dir = Vec2::from_angle(std::f32::consts::TAU * i as f32 / 36.0);
+            let from = dir * (extent + 3_000.0);
+            // Not from inside the planet's own shadow: nobody docks from there.
+            if from.distance(planet.0) < planet.1 + ship + 4_000.0 {
+                continue;
+            }
+            let gate = east.park + east.lane * GATE;
+            let p = transit_path(from, gate, east.lane, Vec2::ZERO, ring, ship, &[planet]);
+            let worst = p.iter().map(|q| q.distance(planet.0) - planet.1).fold(f32::MAX, f32::min);
+            assert!(worst > ship, "from {from}: {worst:.0} u off the planet's surface");
+            if starport_lane_clear(from, Vec2::ZERO, &east, ring, ship, &[planet]) {
+                flown += 1;
+            }
+        }
+        assert!(flown >= 20, "only {flown} of the ways in were clear: still docking at once");
+
+        // The planet across the east arm's lane, the ship between the two
+        // (as the jump drops it): an outer berth's way in is clear.
+        let planet = (Vec2::new(extent + 6_000.0 + 25_000.0, 2_000.0), 25_000.0);
+        let from = Vec2::new(extent + 2_000.0, 5_000.0);
+        assert!(!starport_lane_clear(from, Vec2::ZERO, &east, ring, ship, &[planet]), "the east lane runs into the planet");
+        let outer = crate::world::berths::outer_berths(ring, ship);
+        let ok: Vec<_> = outer.iter().filter(|b| starport_lane_clear(from, Vec2::ZERO, b, ring, ship, &[planet])).map(|b| b.side()).collect();
+        assert!(!ok.is_empty(), "no way in to any outer berth");
     }
 
     #[test]
