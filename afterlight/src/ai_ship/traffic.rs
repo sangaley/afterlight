@@ -270,6 +270,31 @@ pub fn convoy_spread<'a>(ships: impl Iterator<Item = &'a SimulatedShip>) -> f32 
 /// `at`, moved off this system's star and out of every planet's path, with
 /// `margin` to spare: somewhere a ship can be told to go.
 pub fn clear_point(def: &StarSystemDef, at: Vec2, margin: f32) -> Vec2 {
+    // Fleet orders ask this for the same stations and jump points every
+    // frame, and each answer re-rolls the system and walks the planets'
+    // orbits outward step by step. The answer only depends on the inputs.
+    type Key = (u32, u64, [u32; 5]);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Vec2>>> = std::sync::OnceLock::new();
+    let key: Key = (
+        def.id,
+        def.seed,
+        [def.local_center.x.to_bits(), def.local_center.y.to_bits(), at.x.to_bits(), at.y.to_bits(), margin.to_bits()],
+    );
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(&p) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return p;
+    }
+    let p = compute_clear_point(def, at, margin);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // Random open points never repeat; don't let them pile up.
+    if map.len() > 8192 {
+        map.clear();
+    }
+    map.insert(key, p);
+    p
+}
+
+fn compute_clear_point(def: &StarSystemDef, at: Vec2, margin: f32) -> Vec2 {
     let roll = crate::celestial::galaxy::system_roll(def);
     let planets = roll.planet_paths();
     crate::celestial::poi::KeepClear { center: def.local_center, star_radius: roll.star_radius(), planets: &planets }

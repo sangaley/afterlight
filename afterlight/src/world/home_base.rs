@@ -215,6 +215,28 @@ pub fn station_display_name(index: usize) -> String {
 /// the same rolls its spawn makes), so this needs nothing spawned and gives
 /// the same answer whether the system is loaded or not.
 pub fn station_sites(def: &StarSystemDef) -> Vec<StationSite> {
+    // The answer depends only on the system's id, seed and centre, and the
+    // planet rolls behind it cost milliseconds, while the map, nav, traffic
+    // and orders ask for it many times a frame. Remember each system's.
+    type Key = (u32, u64, u32, u32);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Vec<StationSite>>>> =
+        std::sync::OnceLock::new();
+    let key: Key = (def.id, def.seed, def.local_center.x.to_bits(), def.local_center.y.to_bits());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(sites) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return sites.clone();
+    }
+    let sites = compute_station_sites(def);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // New galaxies bring new seeds; keep the cache from growing forever.
+    if map.len() > 4096 {
+        map.clear();
+    }
+    map.insert(key, sites.clone());
+    sites
+}
+
+fn compute_station_sites(def: &StarSystemDef) -> Vec<StationSite> {
     let roll = crate::celestial::galaxy::system_roll(def);
     let planets = roll.planet_paths();
     let keep_clear = KeepClear {
