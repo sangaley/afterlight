@@ -366,9 +366,9 @@ pub fn how_to_reach_her(progress: &SummitProgress, goal: &SummitObjective, here:
     Some(if here == Some(system) {
         // E only turns a station window's tabs: said first, it sent a player
         // pressing it in open space, with nothing happening.
-        "She is at the Silence's starport (the orange ABBESS marker). Press [F] there to dock; its window opens on her, and [Enter] talks.".to_string()
+        "At the Silence's starport (orange ABBESS marker): dock [F], talk [Enter].".to_string()
     } else {
-        "Set a course there with [/], then jump with [G]. Then dock there [F].".to_string()
+        "Course [/], jump [G], then dock [F].".to_string()
     })
 }
 

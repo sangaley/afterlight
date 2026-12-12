@@ -544,13 +544,21 @@ pub fn update_contract_hud(
             status,
         ));
     }
-    // Work taken from contacts at the starports.
-    for job in jobs.active() {
+    // Work taken from contacts at the starports. In a system where one of
+    // them is, only those: the rest are a line saying how many are elsewhere.
+    let held: Vec<&crate::diplomacy::jobs::Job> = jobs.active().collect();
+    let here: Vec<&crate::diplomacy::jobs::Job> = held.iter().copied().filter(|j| streaming.loaded_system == Some(j.system())).collect();
+    let shown = if here.is_empty() { &held } else { &here };
+    for job in shown {
         let mut line = format!("> {}: {}", job.title, job.progress());
         if let Some(at) = job_whereabouts(job, &sim, streaming.loaded_system, ship_pos) {
             line = format!("{line} - {at}");
         }
         lines.push(line);
+    }
+    let elsewhere = held.len() - shown.len();
+    if elsewhere > 0 {
+        lines.push(format!("  + {elsewhere} more job{} elsewhere", if elsewhere == 1 { "" } else { "s" }));
     }
 
     text.0 = lines.join("\n");
