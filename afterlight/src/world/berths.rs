@@ -114,10 +114,29 @@ impl Berth {
     /// What traffic control calls it.
     pub fn called(&self) -> String {
         match self.slot {
-            None => format!("berth called  -  {}, the east arm", self.size.label()),
+            None if self.lane.x > 0.5 => format!("berth called  -  {}, the east arm", self.size.label()),
+            None => format!("berth called  -  {}, off the {} side", self.size.label(), self.side()),
             Some(n) => format!("berth {} called  -  {}, {} side", n + 1, self.size.label(), self.side()),
         }
     }
+}
+
+/// Open berths off a station's other three sides, just outside all of it
+/// (`extent`): any size, for when the east arm's lane runs into a planet and
+/// nothing else fits. No walkway to speak of: the ship lies off the station.
+pub fn outer_berths(extent: f32, ship_radius: f32) -> Vec<Berth> {
+    [Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y]
+        .into_iter()
+        .map(|lane| Berth {
+            slot: None,
+            park: lane * (extent + ship_radius + 1_500.0),
+            lane,
+            tip: lane * (extent + ship_radius * 0.2 + 1_500.0),
+            ship_edge: ship_radius * 0.8,
+            lane_half: 2_200.0,
+            size: BerthSize::Large,
+        })
+        .collect()
 }
 
 /// The east arm's berth: open at its end, any size, never taken by traffic.
@@ -205,7 +224,7 @@ pub const SIZE_DETOUR: f32 = 20_000.0;
 /// `extent` across, a ship reaching `ship_radius`) to the gate, then the lane.
 fn way_in(b: &Berth, from: Vec2, extent: f32, ship_radius: f32) -> f32 {
     let gate = b.park + b.lane * super::docking::GATE;
-    let path = super::docking::transit_path(from, gate, b.lane, Vec2::ZERO, extent, ship_radius);
+    let path = super::docking::transit_path(from, gate, b.lane, Vec2::ZERO, extent, ship_radius, &[]);
     path.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>() + super::docking::GATE
 }
 

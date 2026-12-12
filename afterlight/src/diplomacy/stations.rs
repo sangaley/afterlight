@@ -452,22 +452,33 @@ fn faction_station_docking(
     let called = tip.and_then(|tip| {
         let east = crate::world::berths::east_lane(tip, ship_radius);
         let free = raft.map_or(Vec::new(), |(_, live)| crate::world::berths::free_berths(live, &footprint));
-        let all = crate::world::berths::ranked(free, east, pos - here, extent, ship_radius);
+        let mut all = crate::world::berths::ranked(free, east, pos - here, extent, ship_radius);
         let count = all.len();
+        // Last of all, the open water off the station's other sides: when the
+        // planet is across the east arm's lane and nothing else fits.
+        all.extend(crate::world::berths::ranked(crate::world::berths::outer_berths(extent, ship_radius), crate::world::berths::east_lane(tip, ship_radius), pos - here, extent, ship_radius).into_iter().filter(|b| b.slot.is_none() && b.lane.x < 0.5));
         all.into_iter().find(|b| crate::world::docking::starport_lane_clear(pos, here, b, extent, ship_radius, &bodies)).map(|b| (b, count))
     });
     if let Some((berth, free)) = called {
         let angle = physics.map_or(0.0, |p| p.rotation);
         let note = format!("{}  ({} free for your size)", berth.called(), free);
         let raft = raft.map_or(Entity::PLACEHOLDER, |(e, _)| e);
-        if crate::world::docking::begin_docking_at(&mut docking, &settings, core, name.clone(), here, &berth, extent, pos, angle, ship_radius, note.clone()) {
+        if crate::world::docking::begin_docking_at(&mut docking, &settings, core, name.clone(), here, &berth, extent, pos, angle, ship_radius, note.clone(), &bodies) {
             info!("STARPORT docking at {name}: {note}");
             docking.berth = Some((raft, berth));
             pending.0 = Some((terms, port));
             return;
         }
     } else if tip.is_some() {
-        info!("STARPORT docking at {name}: the planet is across the way in, docking at once");
+        let near = bodies.iter().min_by(|a, b| (a.0.distance(here) - a.1).total_cmp(&(b.0.distance(here) - b.1)));
+        info!(
+            "STARPORT docking at {name}: the planet is across the way in, docking at once (from {:.0} km {:?}, extent {:.0} km, ship {:.1} km, planet {:?})",
+            pos.distance(here) / 1000.0,
+            (pos - here).normalize_or_zero(),
+            extent / 1000.0,
+            ship_radius / 1000.0,
+            near.map(|(c, r)| (format!("{:.0} km off", c.distance(here) / 1000.0), format!("r {:.0} km", r / 1000.0), (*c - here).normalize_or_zero())),
+        );
     }
     market.dock_terms = Some(terms);
     market.dock_port = Some(port);
