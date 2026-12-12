@@ -789,7 +789,7 @@ type Pictured<'w, 's> = Query<
     's,
     (&'static Sprite, &'static Transform, &'static Visibility, Option<&'static HullSegment>, Option<&'static Module>, Has<FarHidden>),
     (
-        Or<(With<HullSegment>, With<Module>, With<super::ship_roof::RoofTile>, With<super::ship_roof::AiRoofTile>)>,
+        Or<(With<HullSegment>, With<Module>, With<super::ship_roof::AiRoofTile>)>,
         Without<FarArtSprite>,
     ),
 >;
@@ -801,7 +801,7 @@ type ChangedBlocks<'w, 's> = Query<
     's,
     &'static ChildOf,
     (
-        Or<(With<HullSegment>, With<Module>, With<super::ship_roof::RoofTile>, With<super::ship_roof::AiRoofTile>)>,
+        Or<(With<HullSegment>, With<Module>, With<super::ship_roof::AiRoofTile>)>,
         Or<(Changed<HullSegment>, Changed<Module>, Changed<Sprite>, Changed<Visibility>, Changed<Transform>)>,
         Without<FarArtSprite>,
     ),
@@ -831,13 +831,35 @@ fn worn(tint: LinearRgba, left: f32) -> LinearRgba {
 /// One sprite going into a picture.
 struct Layer<'q> {
     z: f32,
-    block: Entity,
-    sprite: &'q Sprite,
+    /// What stops drawing once the picture stands in: the block, or the
+    /// roof mesh a quad is drawn in (None before it's drawn).
+    block: Option<Entity>,
+    look: Look<'q>,
     transform: Transform,
     left: f32,
     /// The hull cell it is, for what's standing.
     cell: Option<IVec2>,
     hidden: bool,
+}
+
+/// How a sprite or a roof quad looks.
+struct Look<'q> {
+    image: &'q Handle<Image>,
+    rect: Option<Rect>,
+    size: Option<Vec2>,
+    color: Color,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+impl<'q> Look<'q> {
+    fn of_sprite(s: &'q Sprite) -> Self {
+        Look { image: &s.image, rect: s.rect, size: s.custom_size, color: s.color, flip_x: s.flip_x, flip_y: s.flip_y }
+    }
+
+    fn of_quad(q: &'q super::roof_mesh::RoofQuad) -> Self {
+        Look { image: &q.image, rect: q.rect, size: Some(q.size), color: q.color, flip_x: q.flip_x, flip_y: q.flip_y }
+    }
 }
 
 /// How hurt each cell with something hurt on it is, 0..1 left.
@@ -878,9 +900,11 @@ pub fn bake_far_art(
     mut sprites: Query<(&mut Sprite, &mut Transform), (With<FarArtSprite>, Without<HullSegment>, Without<Module>)>,
     mut cache: Local<MipCache>,
     mut was_far: Local<bool>,
-    frames: Query<(&Transform, &Children), (With<super::ship_roof::RoofFrame>, Without<FarArtSprite>)>,
+    frames: Query<(&Transform, Option<&super::roof_mesh::RoofQuads>, Option<&super::roof_mesh::RoofMeshes>), (With<super::ship_roof::RoofFrame>, Without<FarArtSprite>)>,
     frame_of: Query<&ChildOf, With<super::ship_roof::RoofFrame>>,
     own: Query<(), With<crate::components::Ship>>,
+    changed_roofs: Query<&ChildOf, (With<super::ship_roof::RoofFrame>, Changed<super::roof_mesh::RoofQuads>)>,
+    far_hidden: Query<(), With<FarHidden>>,
 ) {
     let alpha = art_alpha(camera.zoom);
     let full = alpha >= 1.0;
@@ -901,6 +925,12 @@ pub fn bake_far_art(
     // Nothing was watching while the camera was in close.
     let back_out = !std::mem::replace(&mut *was_far, true);
     let now = time.elapsed_secs();
+    // A roof laid again or fitted anew: its ship's picture is behind.
+    for frame in changed_roofs.iter() {
+        if let Ok((_, mut art, ..)) = owners.get_mut(frame.parent()) {
+            art.dirty = true;
+        }
+    }
     for parent in changed.iter() {
         // A roof tile's parent is its ship's roof frame.
         let owner = frame_of.get(parent.parent()).map_or(parent.parent(), |p| p.parent());
@@ -954,14 +984,21 @@ pub fn bake_far_art(
         // A roof hangs off a frame of its own (ship_roof::RoofFrame): its
         // tiles are painted where the frame puts them.
         let mut drawn: Vec<(Entity, (&Sprite, Transform, &Visibility, Option<&HullSegment>, Option<&Module>, bool))> = Vec::new();
+        let mut roof: Vec<Layer> = Vec::new();
         for child in children.iter().flat_map(|c| c.iter()) {
-            if let Ok((frame_tf, kids)) = frames.get(child) {
-                for kid in kids.iter() {
-                    if let Ok((s, t, v, h, m, f)) = pictured.get(kid) {
-                        if *v != Visibility::Hidden {
-                            drawn.push((kid, (s, frame_tf.mul_transform(*t), v, h, m, f)));
-                        }
-                    }
+            if let Ok((frame_tf, quads, meshes)) = frames.get(child) {
+                for (i, q) in quads.iter().flat_map(|q| q.0.iter()).enumerate() {
+                    let block = meshes.and_then(|m| m.entity_of(i));
+                    let transform = frame_tf.mul_transform(q.transform);
+                    roof.push(Layer {
+                        z: transform.translation.z,
+                        block,
+                        look: Look::of_quad(q),
+                        transform,
+                        left: 1.0,
+                        cell: None,
+                        hidden: block.is_some_and(|b| far_hidden.contains(b)),
+                    });
                 }
             } else if let Ok((s, t, v, h, m, f)) = pictured.get(child) {
                 if *v != Visibility::Hidden {
@@ -969,11 +1006,16 @@ pub fn bake_far_art(
                 }
             }
         }
-        looked += drawn.len().max(1);
+        looked += drawn.len().max(1) + roof.len();
         // Damage shows through the roof: the plating over a hurt block is
         // what you actually see of it from out here.
         let hurt = hurt_cells(drawn.iter().map(|(_, (_, _, _, hull, module, _))| (*hull, *module)));
         let default_art = Handle::<Image>::default().id();
+        for layer in &mut roof {
+            if layer.look.image.id() != default_art {
+                layer.left = hurt.get(&crate::building::local_to_grid(layer.transform.translation.truncate())).copied().unwrap_or(1.0);
+            }
+        }
         let mut layers: Vec<Layer> = drawn
             .iter()
             .map(|(block, (sprite, transform, _, hull, module, hidden))| {
@@ -983,25 +1025,26 @@ pub fn bake_far_art(
                 } else {
                     wear_of(*hull, *module)
                 };
-                Layer { z: transform.translation.z, block: *block, sprite, transform: *transform, left, cell: hull.map(|h| h.grid_position), hidden: *hidden }
+                Layer { z: transform.translation.z, block: Some(*block), look: Look::of_sprite(sprite), transform: *transform, left, cell: hull.map(|h| h.grid_position), hidden: *hidden }
             })
             .collect();
+        layers.extend(roof);
         layers.sort_by(|a, b| a.z.total_cmp(&b.z));
 
         // Shrink any art not seen before, then paint bottom up.
         for layer in &layers {
-            cache.get(&images, &layer.sprite.image);
+            cache.get(&images, layer.look.image);
         }
         let mut stamps: Vec<Kept> = layers
             .iter()
             .filter_map(|layer| {
-                let sprite = layer.sprite;
+                let sprite = &layer.look;
                 let t = layer.transform;
                 let source = sprite.image.id();
                 let mip = if source == default_art { white.clone() } else { cache.0.get(&source)?.clone() };
                 let (src_w, src_h) = (mip.w as f32 * mip.step, mip.h as f32 * mip.step);
                 let rect = sprite.rect.unwrap_or(Rect::new(0.0, 0.0, src_w, src_h));
-                let size = sprite.custom_size.unwrap_or(rect.size()) * t.scale.truncate().abs();
+                let size = sprite.size.unwrap_or(rect.size()) * t.scale.truncate().abs();
                 Some(Kept {
                     at: t.translation.truncate(),
                     angle: t.rotation.to_euler(EulerRot::ZYX).0,
@@ -1040,7 +1083,14 @@ pub fn bake_far_art(
         art.seen_at = now;
         art.dirty = false;
         // Fully out, what gets painted stops drawing once its picture is in.
-        let hide: Vec<Entity> = if full { layers.iter().filter(|l| !l.hidden).map(|l| l.block).collect() } else { Vec::new() };
+        let hide: Vec<Entity> = if full {
+            let mut hide: Vec<Entity> = layers.iter().filter(|l| !l.hidden).filter_map(|l| l.block).collect();
+            hide.sort_unstable();
+            hide.dedup();
+            hide
+        } else {
+            Vec::new()
+        };
         let job = Job { stamps, picture: art.picture.take(), painted: std::mem::take(&mut art.painted), may_paint_whole: true, trace };
         // Patches are painted here and now, a few milliseconds' worth a
         // frame (your own ship's always); only a whole picture goes to the
@@ -1084,6 +1134,7 @@ pub fn show_far_art(
     hidden: Query<Entity, With<FarHidden>>,
     mut was_full: Local<bool>,
     frames: Query<&Children, With<super::ship_roof::RoofFrame>>,
+    roof_meshes: Query<(), With<super::roof_mesh::RoofMesh>>,
 ) {
     let alpha = art_alpha(camera.zoom);
     for (art, _) in owners.iter() {
@@ -1115,7 +1166,7 @@ pub fn show_far_art(
                 // The roof, a level down on its frame, goes with the rest.
                 let roof = frames.get(*child).into_iter().flat_map(|kids| kids.iter());
                 for block in std::iter::once(*child).chain(roof) {
-                    if pictured.contains(block) {
+                    if pictured.contains(block) || roof_meshes.contains(block) {
                         commands.entity(block).try_insert((RenderLayers::layer(HIDDEN_LAYER), FarHidden));
                     }
                 }
@@ -1555,13 +1606,12 @@ mod tests {
             TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::all(),
         ));
-        app.world_mut().spawn((
+        let plate = crate::vfx::roof_mesh::RoofQuad::from_sprite(
             Sprite { image: art, custom_size: Some(Vec2::splat(66.0)), ..default() },
             Transform::from_translation(crate::building::grid_to_local(IVec2::ZERO).extend(0.5)),
-            Visibility::Inherited,
-            crate::vfx::ship_roof::RoofTile(1.0),
-            ChildOf(s),
-        ));
+            None,
+        );
+        app.world_mut().spawn((Transform::default(), Visibility::Inherited, crate::vfx::ship_roof::RoofFrame, crate::vfx::roof_mesh::RoofQuads(vec![plate]), ChildOf(s)));
         app.update();
         app.update();
         let before = pixel(&app, s, IVec2::ZERO);
@@ -1581,27 +1631,25 @@ mod tests {
         for x in [-4, 0, 4] {
             hull(&mut app, s, IVec2::new(x, 0));
         }
-        let frame = app.world_mut().spawn((Transform::default(), Visibility::Inherited, crate::vfx::ship_roof::RoofFrame, ChildOf(s))).id();
-        let tile = app
-            .world_mut()
-            .spawn((
-                Sprite { color: Color::srgb(0.9, 0.1, 0.1), custom_size: Some(Vec2::splat(66.0)), ..default() },
-                Transform::from_translation(crate::building::grid_to_local(IVec2::ZERO).extend(0.5)),
-                Visibility::Inherited,
-                crate::vfx::ship_roof::RoofTile(1.0),
-                ChildOf(frame),
-            ))
-            .id();
+        let quad = crate::vfx::roof_mesh::RoofQuad::from_sprite(
+            Sprite { color: Color::srgb(0.9, 0.1, 0.1), custom_size: Some(Vec2::splat(66.0)), ..default() },
+            Transform::from_translation(crate::building::grid_to_local(IVec2::ZERO).extend(0.5)),
+            None,
+        );
+        let frame = app.world_mut().spawn((Transform::default(), Visibility::Inherited, crate::vfx::ship_roof::RoofFrame, crate::vfx::roof_mesh::RoofQuads(vec![quad]), ChildOf(s))).id();
+        // The mesh it's drawn in.
+        let tile = app.world_mut().spawn((Transform::default(), Visibility::Inherited, crate::vfx::roof_mesh::RoofMesh, ChildOf(frame))).id();
+        app.world_mut().entity_mut(frame).insert(crate::vfx::roof_mesh::RoofMeshes::one_mesh(tile, 1));
         app.update();
         app.update();
         let red = pixel(&app, s, IVec2::ZERO);
         assert!(red[0] > red[2], "the roof isn't in the picture: {red:?}");
         assert!(app.world().get::<FarHidden>(tile).is_some(), "the roof draws over its picture");
 
-        app.world_mut().get_mut::<Sprite>(tile).unwrap().color = Color::srgb(0.1, 0.1, 0.9);
+        app.world_mut().get_mut::<crate::vfx::roof_mesh::RoofQuads>(frame).unwrap().0[0].color = Color::srgb(0.1, 0.1, 0.9);
         app.world_mut().get_mut::<FarArt>(s).unwrap().seen_at = app.world().resource::<Time>().elapsed_secs() + 100.0;
         app.update();
-        assert!(app.world().get::<FarArt>(s).unwrap().dirty, "a roof tile changed and its ship's picture didn't notice");
+        assert!(app.world().get::<FarArt>(s).unwrap().dirty, "a roof quad changed and its ship's picture didn't notice");
 
         // In close and out again: hidden again with the rest.
         app.world_mut().resource_mut::<CameraState>().zoom = 3.0;

@@ -20,6 +20,7 @@ use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 
 use crate::ai_ship::livery::{Livery, Pattern};
+use super::roof_mesh::{Roof, RoofMeshes, RoofQuads};
 
 use crate::ai_ship::components::OwnedByAiShip;
 use crate::building::{footprints, grid_to_local, ShipGrid};
@@ -246,6 +247,25 @@ pub fn update_ship_roof(
 #[allow(clippy::too_many_arguments)]
 pub fn lay_roof(
     commands: &mut Commands,
+    assets: &AssetServer,
+    ship: Entity,
+    (zoom, turn, _alpha): (f32, Quat, f32),
+    mine_hull: &[&HullSegment],
+    mine_modules: &[&Module],
+    scars: &Scars,
+    paint: &Paintwork,
+    wrecked: bool,
+) {
+    // Laid as data at full strength: the meshes drawn from it fade with the
+    // zoom (roof_mesh), and the far pictures paint it solid.
+    let mut roof = Roof::default();
+    lay_quads(&mut roof, assets, ship, (zoom, turn, 1.0), mine_hull, mine_modules, scars, paint, wrecked);
+    commands.entity(ship).try_insert(RoofQuads(roof.quads));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lay_quads(
+    commands: &mut Roof,
     assets: &AssetServer,
     ship: Entity,
     (zoom, turn, alpha): (f32, Quat, f32),
@@ -572,7 +592,7 @@ pub fn lay_roof(
 /// together, and each system's indicator light -- the points of colour the
 /// eye lands on.
 fn lay_parts(
-    commands: &mut Commands,
+    commands: &mut Roof,
     lay: &Lay,
     assets: &AssetServer,
     (footprints, types, shown): (&[(Vec<IVec2>, bool, bool)], &[crate::components::ModuleType], &[bool]),
@@ -770,6 +790,24 @@ impl Edge {
     }
 }
 
+impl Edge {
+    /// Fit a laid quad of this edge for a zoom and heading, at full
+    /// strength. Whether it changed.
+    pub fn fit_quad(&self, q: &mut super::roof_mesh::RoofQuad, zoom: f32, turn: Quat) -> bool {
+        let mut sprite = Sprite { custom_size: Some(q.size), color: q.color, ..default() };
+        let mut tf = q.transform;
+        self.fit(&mut &mut sprite, &mut &mut tf, zoom, turn, 1.0);
+        let size = sprite.custom_size.unwrap_or(q.size);
+        if size == q.size && sprite.color == q.color && tf == q.transform {
+            return false;
+        }
+        q.size = size;
+        q.color = sprite.color;
+        q.transform = tf;
+        true
+    }
+}
+
 /// What the edges are laid with: the ship, the camera's zoom, the ship's
 /// heading and the roof's alpha.
 struct Lay {
@@ -782,11 +820,11 @@ struct Lay {
 }
 
 impl Lay {
-    fn edge(&self, commands: &mut Commands, at: Vec2, normal: Vec2, length: f32, kind: EdgeKind, z: f32) {
+    fn edge(&self, commands: &mut Roof, at: Vec2, normal: Vec2, length: f32, kind: EdgeKind, z: f32) {
         self.edge_rise(commands, at, normal, length, kind, 2.0, z);
     }
 
-    fn edge_rise(&self, commands: &mut Commands, at: Vec2, normal: Vec2, length: f32, kind: EdgeKind, rise: f32, z: f32) {
+    fn edge_rise(&self, commands: &mut Roof, at: Vec2, normal: Vec2, length: f32, kind: EdgeKind, rise: f32, z: f32) {
         let edge = Edge { at, normal, length, kind, rise, tint: self.trim };
         // Sized from the start: a sprite spawned at no size has no bounds to
         // draw within, and the renderer never shows it.
@@ -796,18 +834,18 @@ impl Lay {
     }
 
     /// Along the side of `cell` that faces `d`.
-    fn side(&self, commands: &mut Commands, cell: IVec2, d: IVec2, kind: EdgeKind, z: f32) {
+    fn side(&self, commands: &mut Roof, cell: IVec2, d: IVec2, kind: EdgeKind, z: f32) {
         self.side_rise(commands, cell, d, kind, 2.0, z);
     }
 
-    fn side_rise(&self, commands: &mut Commands, cell: IVec2, d: IVec2, kind: EdgeKind, rise: f32, z: f32) {
+    fn side_rise(&self, commands: &mut Roof, cell: IVec2, d: IVec2, kind: EdgeKind, rise: f32, z: f32) {
         let g = crate::building::GRID_SIZE;
         self.edge_rise(commands, grid_to_local(cell) + d.as_vec2() * (g * 0.5), d.as_vec2(), g, kind, rise, z);
     }
 
     /// A right triangle of roof, its right angle at `corner` and its legs
     /// `leg` long running back from it along the grid.
-    fn triangle(&self, commands: &mut Commands, image: &Handle<Image>, corner: Vec2, toward: IVec2, leg: f32, colour: Color, z: f32) {
+    fn triangle(&self, commands: &mut Roof, image: &Handle<Image>, corner: Vec2, toward: IVec2, leg: f32, colour: Color, z: f32) {
         // The art is the lower-left half of a square: turn it so its right
         // angle sits at the corner asked for.
         let turn = match (toward.x, toward.y) {
@@ -837,7 +875,7 @@ const ANGLE_LIP_Z: f32 = ROOF_Z + 0.0145;
 /// the hull's shadow running along the slope. Returns the hull sides closed
 /// over.
 fn lay_outline(
-    commands: &mut Commands,
+    commands: &mut Roof,
     lay: &Lay,
     image: &Handle<Image>,
     skin: &HashSet<IVec2>,
@@ -885,7 +923,7 @@ fn lay_outline(
 /// Returns the cell sides a fill has closed over, which get no lip.
 #[allow(clippy::too_many_arguments)]
 fn lay_angles(
-    commands: &mut Commands,
+    commands: &mut Roof,
     lay: &Lay,
     image: &Handle<Image>,
     (rooms, room_size, height): (&HashMap<IVec2, usize>, &HashMap<usize, usize>, &HashMap<IVec2, u8>),
@@ -992,7 +1030,7 @@ fn lay_angles(
 /// the bow.
 #[allow(clippy::too_many_arguments)]
 fn lay_depth(
-    commands: &mut Commands,
+    commands: &mut Roof,
     lay: &Lay,
     (rooms, bridge, closed, wedges): (&HashMap<IVec2, usize>, &HashSet<IVec2>, &HashSet<(IVec2, IVec2)>, &[(IVec2, Vec2)]),
     height: &HashMap<IVec2, u8>,
@@ -1676,7 +1714,7 @@ fn decal_share() -> f32 {
 /// fits, single-cell pieces in what's left. Each piece is the art tinted
 /// with the room's paint, and its decal -- lights, hazard stripes -- in its
 /// own colours on top.
-fn lay_art(commands: &mut Commands, lay: &Lay, assets: &AssetServer, cells: &[IVec2], kind: &str, paint: Vec3) {
+fn lay_art(commands: &mut Roof, lay: &Lay, assets: &AssetServer, cells: &[IVec2], kind: &str, paint: Vec3) {
     let g = crate::building::GRID_SIZE;
     let room: HashSet<IVec2> = cells.iter().copied().collect();
     let mut used: HashSet<IVec2> = HashSet::new();
@@ -1724,7 +1762,7 @@ fn lay_art(commands: &mut Commands, lay: &Lay, assets: &AssetServer, cells: &[IV
 /// and anything else stay plain.
 #[allow(clippy::too_many_arguments)]
 fn lay_marks(
-    commands: &mut Commands,
+    commands: &mut Roof,
     lay: &Lay,
     assets: &AssetServer,
     (footprints, types, scheme): (&[(Vec<IVec2>, bool, bool)], &[crate::components::ModuleType], &Scheme),
@@ -1746,7 +1784,7 @@ fn lay_marks(
         }
     }
     let z = ROOF_Z + 0.005;
-    let stamp = |commands: &mut Commands, at: Vec2, size: f32, path: &'static str, rgb: Vec3, share: f32| {
+    let stamp = |commands: &mut Roof, at: Vec2, size: f32, path: &'static str, rgb: Vec3, share: f32| {
         commands.spawn((
             Sprite {
                 image: assets.load(path),
@@ -1838,7 +1876,7 @@ pub fn room_rects(cells: &[IVec2]) -> Vec<(IVec2, IVec2)> {
 
 /// Lay a room as its pieces: each rectangle one piece of art, drawn long
 /// side across and turned to stand upright where the rectangle does.
-fn lay_pieces(commands: &mut Commands, lay: &Lay, assets: &AssetServer, cells: &[IVec2], kind: &str) {
+fn lay_pieces(commands: &mut Roof, lay: &Lay, assets: &AssetServer, cells: &[IVec2], kind: &str) {
     let g = crate::building::GRID_SIZE;
     for (lo, size) in room_rects(cells) {
         let (long, short) = (size.x.max(size.y), size.x.min(size.y));
@@ -2408,62 +2446,56 @@ pub fn shading_heading(turn: Quat, zoom: f32) -> Quat {
     Quat::from_rotation_z((angle / step).round() * step)
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn fit_roofs(
+    mut commands: Commands,
     camera: Res<CameraState>,
     inside: Res<SeeInside>,
     view: PlayerRoofView,
-    owners: Query<(&GlobalTransform, Has<Ship>, Has<PressureOverlayVisible>)>,
-    frames: Query<&ChildOf, With<RoofFrame>>,
-    mut tiles: Query<(&mut Sprite, Ref<RoofTile>, Option<Ref<Edge>>, &mut Transform, &ChildOf)>,
-    mut seen: Local<HashMap<Entity, Option<(f32, Quat, bool)>>>,
-    mut fitted: Local<(f32, HashMap<Entity, (f32, Quat)>)>,
+    owners: Query<(Has<Ship>, Has<PressureOverlayVisible>)>,
+    mut frames: Query<(Entity, &ChildOf, &GlobalTransform, &mut RoofQuads, Option<&mut RoofMeshes>), With<RoofFrame>>,
+    images: Res<Assets<Image>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
 ) {
-    // A tile's look comes from its ship's roof alpha, heading step and the
-    // zoom alone. A ship whose three are as they were last frame keeps its
-    // tiles as they are, unless something else touched a tile (or it is new):
-    // fitting every tile every frame was ~1 ms of a fleet fight.
-    seen.clear();
-    let zoomed = fitted.0 != camera.zoom;
-    fitted.0 = camera.zoom;
-    let mut last: Option<(Entity, Option<(f32, Quat, bool)>)> = None;
-    for (mut sprite, tile, edge, mut tf, parent) in tiles.iter_mut() {
-        let owner = parent.parent();
-        // Tiles of one ship mostly come one after another.
-        let found = match last {
-            Some((e, found)) if e == owner => found,
-            _ => {
-                let found = *seen.entry(owner).or_insert_with(|| {
-                    // Lit by the frame's turn, shown as its ship's roof is.
-                    let ship = frames.get(owner).map_or(owner, |p| p.parent());
-                    let (mine, air) = owners.get(ship).map_or((false, false), |(_, mine, air)| (mine, air));
-                    owners.get(owner).ok().map(|(gt, _, _)| {
-                        let alpha = if mine { view.alpha(own_roof_alpha(camera.zoom, &inside, air)) } else { roof_alpha(camera.zoom) };
-                        let turn = shading_heading(gt.to_scale_rotation_translation().1, camera.zoom);
-                        let moved = fitted.1.insert(owner, (alpha, turn)) != Some((alpha, turn));
-                        (alpha, turn, zoomed || moved)
-                    })
-                });
-                last = Some((owner, found));
-                found
+    // A roof's look comes from its ship's roof alpha, heading step and the
+    // zoom alone: edges are fitted again only when the zoom or the heading
+    // step moves, and the fade is one colour a mesh.
+    for (frame, parent, gt, mut quads, drawn) in frames.iter_mut() {
+        let (mine, air) = owners.get(parent.parent()).unwrap_or((false, false));
+        let alpha = if mine { view.alpha(own_roof_alpha(camera.zoom, &inside, air)) } else { roof_alpha(camera.zoom) };
+        let turn = shading_heading(gt.to_scale_rotation_translation().1, camera.zoom);
+        let want = (camera.zoom, turn);
+        let mut moved = false;
+        if drawn.as_ref().and_then(|d| d.fitted) != Some(want) {
+            for q in quads.bypass_change_detection().0.iter_mut() {
+                if let Some(edge) = q.edge {
+                    moved |= edge.fit_quad(q, camera.zoom, turn);
+                }
             }
-        };
-        let Some((alpha, turn, moved)) = found else {
-            continue;
-        };
-        if !moved && !sprite.is_changed() && !tf.is_changed() && !tile.is_changed() && !edge.as_ref().is_some_and(|e| e.is_changed()) {
-            continue;
+            // Only a real change reaches the far picture (far_art).
+            if moved {
+                quads.set_changed();
+            }
         }
-        if let Some(edge) = edge {
-            edge.fit(&mut sprite, &mut tf, camera.zoom, turn, alpha);
-            continue;
-        }
-        let want = alpha * tile.0;
-        if (sprite.color.alpha() - want).abs() > 0.001 {
-            sprite.color.set_alpha(want);
+        match drawn {
+            Some(mut d) => {
+                if moved {
+                    super::roof_mesh::refill_edges(&d, &quads.0, &mut meshes);
+                }
+                d.fitted = Some(want);
+                super::roof_mesh::fade(&mut d, alpha, &mut materials);
+            }
+            None => {
+                if !super::roof_mesh::ready(&quads.0, &images) {
+                    continue;
+                }
+                let mut d = super::roof_mesh::mesh_roof(&mut commands, frame, &quads.0, alpha, &images, &mut meshes, &mut materials);
+                d.fitted = Some(want);
+                commands.entity(frame).try_insert(d);
+            }
         }
     }
-    let seen = &*seen;
-    fitted.1.retain(|owner, _| seen.contains_key(owner));
 }
 
 /// The roof plate texture for a hull material.
@@ -2790,64 +2822,80 @@ mod tests {
 
     use super::*;
 
-    /// Tiles are fitted when new, when touched, when their ship turns a step
-    /// or the zoom moves; otherwise they're left as they are.
-    #[test]
-    fn roof_tiles_are_refitted_only_when_something_moved() {
+    fn roof_world(zoom: f32) -> (World, Schedule) {
         let mut world = World::new();
-        world.insert_resource(CameraState { zoom: 12.0, ..default() });
+        world.insert_resource(CameraState { zoom, ..default() });
         world.insert_resource(SeeInside::default());
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<ColorMaterial>>();
         let mut schedule = Schedule::default();
         schedule.add_systems(fit_roofs);
-        let ship = world.spawn((Transform::default(), GlobalTransform::default())).id();
-        let tile = world.spawn((Sprite { color: Color::srgba(1.0, 1.0, 1.0, 0.0), ..default() }, RoofTile(1.0), Transform::default(), ChildOf(ship))).id();
-        let alpha = |world: &World| world.get::<Sprite>(tile).unwrap().color.alpha();
-        let want = roof_alpha(12.0);
-        assert!(want > 0.5);
-
-        schedule.run(&mut world);
-        assert_eq!(alpha(&world), want, "a new tile is fitted");
-
-        world.get_mut::<Sprite>(tile).unwrap().color.set_alpha(0.3);
-        schedule.run(&mut world);
-        assert_eq!(alpha(&world), want, "a tile something else touched is fitted again");
-
-        world.get_mut::<Sprite>(tile).unwrap().bypass_change_detection().color.set_alpha(0.5);
-        schedule.run(&mut world);
-        assert_eq!(alpha(&world), 0.5, "nothing moved: the tile is left alone");
-
-        *world.get_mut::<GlobalTransform>(ship).unwrap() = GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_z(1.0)));
-        schedule.run(&mut world);
-        assert_eq!(alpha(&world), want, "the ship turned a step: fitted");
-
-        world.get_mut::<Sprite>(tile).unwrap().bypass_change_detection().color.set_alpha(0.5);
-        world.resource_mut::<CameraState>().zoom = 14.0;
-        schedule.run(&mut world);
-        assert_eq!(alpha(&world), roof_alpha(14.0), "the zoom moved: fitted");
+        (world, schedule)
     }
 
-    /// A roof hangs off its ship's frame: lit by the ship's turn and shown
-    /// as that ship's roof is -- your own roof comes off in the air view, an
-    /// AI ship's doesn't.
+    fn edge_quad() -> super::super::roof_mesh::RoofQuad {
+        let edge = Edge { at: Vec2::ZERO, normal: Vec2::X, length: 66.0, kind: EdgeKind::Lip, rise: 2.0, tint: Vec3::ONE };
+        let (mut sprite, mut tf) = (Sprite::default(), Transform::from_xyz(0.0, 0.0, ROOF_Z));
+        edge.fit(&mut &mut sprite, &mut &mut tf, 12.0, Quat::IDENTITY, 1.0);
+        super::super::roof_mesh::RoofQuad::from_sprite(sprite, tf, Some(edge))
+    }
+
+    fn roof_on(world: &mut World, ship: Entity) -> Entity {
+        let gt = *world.get::<GlobalTransform>(ship).unwrap();
+        let plate = super::super::roof_mesh::RoofQuad::from_sprite(
+            Sprite { custom_size: Some(Vec2::splat(66.0)), ..default() },
+            Transform::from_xyz(0.0, 0.0, ROOF_Z),
+            None,
+        );
+        world.spawn((Transform::default(), gt, RoofFrame, RoofQuads(vec![plate, edge_quad()]), ChildOf(ship))).id()
+    }
+
+    /// A roof is drawn once its art is in; its edges are fitted again when
+    /// the ship turns a step or the zoom moves, and otherwise left alone;
+    /// the fade is the meshes'.
+    #[test]
+    fn a_roof_is_drawn_and_refitted_only_when_something_moved() {
+        let (mut world, mut schedule) = roof_world(12.0);
+        let ship = world.spawn((Transform::default(), GlobalTransform::default())).id();
+        let frame = roof_on(&mut world, ship);
+        schedule.run(&mut world);
+        world.flush();
+        let drawn = world.get::<RoofMeshes>(frame).expect("a roof with its art in is drawn");
+        assert_eq!(drawn.alpha, roof_alpha(12.0));
+        assert_eq!(drawn.groups.len(), 1, "one image at one height is one mesh");
+
+        let edge_colour = |world: &World| world.get::<RoofQuads>(frame).unwrap().0[1].color;
+        let fitted = edge_colour(&world);
+        world.get_mut::<RoofQuads>(frame).unwrap().bypass_change_detection().0[1].color = Color::NONE;
+        schedule.run(&mut world);
+        assert_eq!(edge_colour(&world), Color::NONE, "nothing moved: the edge is left alone");
+
+        *world.get_mut::<GlobalTransform>(frame).unwrap() = GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_z(1.0)));
+        schedule.run(&mut world);
+        assert_ne!(edge_colour(&world), Color::NONE, "the ship turned a step: fitted");
+
+        world.get_mut::<RoofQuads>(frame).unwrap().bypass_change_detection().0[1].color = Color::NONE;
+        world.resource_mut::<CameraState>().zoom = 4.5;
+        schedule.run(&mut world);
+        assert_ne!(edge_colour(&world), Color::NONE, "the zoom moved: fitted");
+        assert_eq!(world.get::<RoofMeshes>(frame).unwrap().alpha, roof_alpha(4.5), "the roof fades with the zoom");
+        let _ = fitted;
+    }
+
+    /// A roof hangs off its ship's frame and is shown as that ship's roof
+    /// is: your own roof comes off in the air view, an AI ship's doesn't.
     #[test]
     fn a_roof_on_its_frame_is_its_ships_roof() {
-        let mut world = World::new();
-        world.insert_resource(CameraState { zoom: 12.0, ..default() });
-        world.insert_resource(SeeInside::default());
-        let mut schedule = Schedule::default();
-        schedule.add_systems(fit_roofs);
-        let tile_on = |world: &mut World, ship: Entity| {
-            let gt = *world.get::<GlobalTransform>(ship).unwrap();
-            let frame = world.spawn((Transform::default(), gt, RoofFrame, ChildOf(ship))).id();
-            world.spawn((Sprite { color: Color::srgba(1.0, 1.0, 1.0, 0.5), ..default() }, RoofTile(1.0), Transform::default(), ChildOf(frame))).id()
-        };
+        let (mut world, mut schedule) = roof_world(12.0);
         let mine = world.spawn((Ship, PressureOverlayVisible, Transform::default(), GlobalTransform::default())).id();
         let theirs = world.spawn((Transform::default(), GlobalTransform::default())).id();
-        let (my_tile, their_tile) = (tile_on(&mut world, mine), tile_on(&mut world, theirs));
+        let (my_roof, their_roof) = (roof_on(&mut world, mine), roof_on(&mut world, theirs));
         schedule.run(&mut world);
-        let alpha = |world: &World, tile: Entity| world.get::<Sprite>(tile).unwrap().color.alpha();
-        assert_eq!(alpha(&world, my_tile), 0.0, "your roof stays on in the air view");
-        assert_eq!(alpha(&world, their_tile), roof_alpha(12.0));
+        world.flush();
+        let alpha = |world: &World, frame: Entity| world.get::<RoofMeshes>(frame).unwrap().alpha;
+        assert_eq!(alpha(&world, my_roof), 0.0, "your roof stays on in the air view");
+        assert_eq!(alpha(&world, their_roof), roof_alpha(12.0));
     }
 
     #[test]

@@ -351,6 +351,7 @@ pub fn paint_ship_looks(
     kids: Query<&Children>,
     sprites: Query<(&Sprite, &Transform)>,
     placed: Query<&Transform>,
+    laid: Query<&crate::vfx::roof_mesh::RoofQuads>,
 ) {
     if !ship_look() {
         return;
@@ -488,7 +489,19 @@ pub fn paint_ship_looks(
             continue;
         }
         // Everything laid under the stand-in, placed in its frame.
-        let mut roof: Vec<(&Sprite, Transform)> = Vec::new();
+        // The roof is laid as data on the stand-in (vfx::roof_mesh).
+        let quads: Vec<(Sprite, Transform)> = laid
+            .get(st.stand_in)
+            .map(|q| {
+                q.0.iter()
+                    .map(|q| {
+                        let sprite = Sprite { image: q.image.clone(), rect: q.rect, color: q.color, custom_size: Some(q.size), flip_x: q.flip_x, flip_y: q.flip_y, ..default() };
+                        (sprite, q.transform)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut roof: Vec<(&Sprite, Transform)> = quads.iter().map(|(s, t)| (s, *t)).collect();
         let mut walk: Vec<(Entity, Transform)> = vec![(st.stand_in, Transform::IDENTITY)];
         while let Some((at, frame)) = walk.pop() {
             for k in kids.get(at).map(|c| c.iter().collect::<Vec<_>>()).unwrap_or_default() {

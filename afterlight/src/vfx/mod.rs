@@ -4,6 +4,7 @@ pub mod screen_effects;
 pub mod block_visuals;
 pub mod hull_seams;
 pub mod ship_roof;
+pub mod roof_mesh;
 pub mod warp_light;
 pub mod roof_wear;
 pub mod paint_gen;
