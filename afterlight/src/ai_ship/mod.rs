@@ -127,6 +127,14 @@ impl Plugin for AiShipPlugin {
             // init_world_simulation reads GalaxyMap/SystemStreamingManager
             // to know which system(s) to populate.
             .add_systems(OnEnter(GameState::Exploring), simulation::init_world_simulation.after(crate::celestial::galaxy::generate_galaxy_on_enter))
+            // And while docked at the start, so the ships about Haven are this
+            // run's from the first frame, not swapped in on the first cast-off.
+            .add_systems(
+                Update,
+                simulation::init_world_simulation
+                    .after(crate::celestial::galaxy::generate_galaxy_on_enter)
+                    .run_if(in_state(GameState::StationDocked)),
+            )
             .add_systems(
                 Update,
                 (

@@ -109,6 +109,18 @@ impl Plugin for CelestialPlugin {
             // the galaxy layout always exists before Haven tries to read
             // its assigned StarSystemDef from it.
             .add_systems(OnEnter(GameState::Exploring), (galaxy::generate_galaxy_on_enter, spawn_initial_system).chain())
+            // A new run starts docked at Haven, and the galaxy used to wait for
+            // the first cast-off: the sky was painted from an empty galaxy's
+            // seed, then repainted (another colour) and the traffic spawned the
+            // moment F took you out. Made while docked, after the new run's
+            // reset has emptied the old one. Both early-return once done.
+            .add_systems(
+                Update,
+                (galaxy::generate_galaxy_on_enter, spawn_initial_system)
+                    .chain()
+                    .after(crate::meta::reset_for_new_game)
+                    .run_if(in_state(GameState::StationDocked)),
+            )
         ;
     }
 }
