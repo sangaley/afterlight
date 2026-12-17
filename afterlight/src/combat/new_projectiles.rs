@@ -1204,6 +1204,14 @@ pub fn check_projectile_hits(
     mut ai_damage_events: MessageWriter<crate::events::AiShipDamaged>,
     mut player_hits: PlayerHitEffects,
 ) {
+    // Each ship's turrets, in child order, found the first time a round
+    // comes near it this frame. Searched for every round, it was a walk of
+    // the ship's whole child list -- thousands on a big ship -- per round.
+    let mut turrets_of: bevy::platform::collections::HashMap<Entity, Vec<(Entity, GlobalTransform)>> = Default::default();
+    // And, per ship or turret hit this frame, which live part stands in each
+    // cell (the first in child order, as the search per hit found), for the
+    // part under a plate: found once, not per hit.
+    let mut part_cells: bevy::platform::collections::HashMap<Entity, bevy::platform::collections::HashMap<IVec2, Entity>> = Default::default();
     'projectiles: for (proj_entity, mut proj, mut proj_transform, mut proj_vel, mut proj_sprite) in proj_query.iter_mut() {
         // Spent this frame: move_projectiles already queued its despawn. Both
         // systems sit in the same tuple and queue commands before the flush, so
@@ -1292,11 +1300,11 @@ pub fn check_projectile_hits(
                     surface: crate::combat::impact::SurfaceHit,
                 }
                 let mut best: Option<LayerHit> = None;
+                let turrets = turrets_of
+                    .entry(ai_entity)
+                    .or_insert_with(|| children.iter().filter_map(|c| turret_layers.get(c).ok().map(|(gt, _)| (c, *gt))).collect());
                 let layers = std::iter::once((ai_entity, false, false, *ai_gt)).chain(
-                    children
-                        .iter()
-                        .filter_map(|c| turret_layers.get(c).ok().map(|(gt, _)| (c, *gt)))
-                        .flat_map(|(c, gt)| [(c, true, false, gt), (c, true, true, gt)]),
+                    turrets.iter().flat_map(|&(c, gt)| [(c, true, false, gt), (c, true, true, gt)]),
                 );
                 for (layer, is_turret, roof, layer_gt) in layers {
                     let layer_grid = if roof { grids.1.get(layer).map(|r| &r.0) } else { grids.0.get(layer) };
@@ -1415,13 +1423,21 @@ pub fn check_projectile_hits(
                     // (it owns the cell), so the module beneath is found by
                     // footprint, not by which sprite centre happened to be a
                     // hair nearer the round.
-                    let covered = children.iter().find(|child| {
-                        ai_module_query.get(*child).ok().is_some_and(|(module, _)| {
-                            let footprint = crate::building::footprints::footprint_override(module.module_type);
-                            crate::building::ShipGrid::cells_for(module.grid_position, module.size, module.rotation, footprint)
-                                .contains(&step.cell)
+                    let covered = part_cells
+                        .entry(layer)
+                        .or_insert_with(|| {
+                            let mut at: bevy::platform::collections::HashMap<IVec2, Entity> = Default::default();
+                            for child in children.iter() {
+                                let Ok((module, _)) = ai_module_query.get(child) else { continue };
+                                let footprint = crate::building::footprints::footprint_override(module.module_type);
+                                for cell in crate::building::ShipGrid::cells_for(module.grid_position, module.size, module.rotation, footprint) {
+                                    at.entry(cell).or_insert(child);
+                                }
+                            }
+                            at
                         })
-                    });
+                        .get(&step.cell)
+                        .copied();
                     let pass = match covered {
                         Some(_) if !stopped => crate::combat::ammo_types::armor_pass_through(proj.ammo),
                         _ => 0.0,

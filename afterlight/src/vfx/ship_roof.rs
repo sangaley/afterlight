@@ -2447,11 +2447,16 @@ pub fn hide_wreckage_under_roof(
 /// your own picture was repainted whole ~10 times a second without end: a
 /// block shot off waited behind those repaints to leave the picture. From
 /// this far out an eighth of a turn is as fine as the light needs to be.
+///
+/// Close in, a step of 1.5 degrees: a turning ship's every edge was fitted
+/// and its roof meshes sent again each frame, several milliseconds in a
+/// fight, while a step that fine moves a cast shadow less than a pixel.
 pub fn shading_heading(turn: Quat, zoom: f32) -> Quat {
-    if super::far_art::art_alpha(zoom) <= 0.0 {
-        return turn;
-    }
-    let step = std::f32::consts::FRAC_PI_4;
+    let step = if super::far_art::art_alpha(zoom) <= 0.0 {
+        1.5_f32.to_radians()
+    } else {
+        std::f32::consts::FRAC_PI_4
+    };
     let angle = turn.to_euler(EulerRot::ZYX).0;
     Quat::from_rotation_z((angle / step).round() * step)
 }
@@ -2784,7 +2789,9 @@ mod tests {
         assert!(super::super::far_art::art_alpha(far) > 0.0 && super::super::far_art::art_alpha(close) == 0.0);
         let a = bevy::math::Quat::from_rotation_z(0.25);
         let b = bevy::math::Quat::from_rotation_z(0.27);
-        assert_eq!(super::shading_heading(a, close), a);
+        // Close in, within a hair of the ship's own heading.
+        let near = super::shading_heading(a, close).to_euler(bevy::math::EulerRot::ZYX).0;
+        assert!((near - 0.25).abs() <= 0.75_f32.to_radians() + 1e-4);
         assert_eq!(super::shading_heading(a, far), super::shading_heading(b, far));
         let snapped = super::shading_heading(bevy::math::Quat::from_rotation_z(1.0), far).to_euler(bevy::math::EulerRot::ZYX).0;
         assert!((snapped - 1.0).abs() <= std::f32::consts::FRAC_PI_8 + 1e-4);

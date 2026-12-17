@@ -102,36 +102,65 @@ pub fn go_dark(galaxy: &mut GalaxyMap, id: u32) -> Option<(AiShipType, bool)> {
 /// How many jumps a system is from the nearest one the dark has taken: 0 if
 /// it's taken, None if nothing is.
 pub fn hops_from_dark(galaxy: &GalaxyMap, id: u32) -> Option<u32> {
-    use crate::celestial::galaxy::nearest_neighbors;
-    let taken = |id: u32| galaxy.systems.iter().find(|s| s.id == id).is_some_and(is_taken);
-    if taken(id) {
-        return Some(0);
+    hop_map(galaxy).get(&id).copied()
+}
+
+/// Every system's jumps from the dark, worked out once for the galaxy as it
+/// stands and kept until a system falls (or the map is another). Searched
+/// out per call, each step of the search found every system's neighbours
+/// again: a market open by a station paid for that every frame, and the
+/// refugee and border passes once for every system in the galaxy.
+fn hop_map(galaxy: &GalaxyMap) -> std::sync::Arc<std::collections::HashMap<u32, u32>> {
+    use std::hash::{Hash, Hasher};
+    type Cached = Option<(u64, std::sync::Arc<std::collections::HashMap<u32, u32>>)>;
+    static CACHE: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for s in &galaxy.systems {
+        (s.id, s.galaxy_pos.x.to_bits(), s.galaxy_pos.y.to_bits(), is_taken(s)).hash(&mut h);
     }
-    let neighbours = |id: u32| {
-        let mut n = nearest_neighbors(galaxy, id, 3);
-        n.extend(galaxy.systems.iter().filter(|s| nearest_neighbors(galaxy, s.id, 3).contains(&id)).map(|s| s.id));
-        n
-    };
-    let (mut seen, mut ring) = (vec![id], vec![id]);
-    for d in 1..=galaxy.systems.len() as u32 {
+    let key = h.finish();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, map)) = cache.as_ref() {
+        if *k == key {
+            return map.clone();
+        }
+    }
+    let map = std::sync::Arc::new(compute_hops(galaxy));
+    *cache = Some((key, map.clone()));
+    map
+}
+
+/// From every taken system at once, out along the jump lanes: a system's
+/// three nearest, and every system that counts it among its three nearest.
+fn compute_hops(galaxy: &GalaxyMap) -> std::collections::HashMap<u32, u32> {
+    use crate::celestial::galaxy::nearest_neighbors;
+    let mut lanes: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+    for s in &galaxy.systems {
+        for n in nearest_neighbors(galaxy, s.id, 3) {
+            lanes.entry(s.id).or_default().push(n);
+            lanes.entry(n).or_default().push(s.id);
+        }
+    }
+    let mut hops: std::collections::HashMap<u32, u32> = Default::default();
+    let mut ring: Vec<u32> = galaxy.systems.iter().filter(|s| is_taken(s)).map(|s| s.id).collect();
+    for &id in &ring {
+        hops.insert(id, 0);
+    }
+    let mut d = 0;
+    while !ring.is_empty() {
+        d += 1;
         let mut next = Vec::new();
         for at in &ring {
-            for n in neighbours(*at) {
-                if taken(n) {
-                    return Some(d);
-                }
-                if !seen.contains(&n) {
-                    seen.push(n);
+            for &n in lanes.get(at).map(Vec::as_slice).unwrap_or(&[]) {
+                if let std::collections::hash_map::Entry::Vacant(e) = hops.entry(n) {
+                    e.insert(d);
                     next.push(n);
                 }
             }
         }
-        if next.is_empty() {
-            return None;
-        }
         ring = next;
     }
-    None
+    hops
 }
 
 /// What the dark does to prices: a station next to it charges 40% more and
@@ -615,6 +644,55 @@ mod tests {
         assert!(front_prices(&galaxy, Some(next)).1 < 1.0);
         assert!(front_scarcity(&galaxy, Some(next)) > 1.0, "fuel and repairs cost most");
         assert_eq!(front_scarcity(&galaxy, Some(0)).max(1.0), front_scarcity(&galaxy, Some(0)));
+    }
+
+    /// The galaxy-wide map gives what searching out from each system gave.
+    #[test]
+    fn every_systems_distance_from_the_dark_matches_a_search_from_it() {
+        use crate::celestial::galaxy::nearest_neighbors;
+        let mut galaxy = crate::celestial::galaxy::generate_galaxy_map(42);
+        seed_origin(&mut galaxy);
+        // And a second front, so a system can be nearer either.
+        let far = galaxy.systems[galaxy.systems.len() - 1].id;
+        take(&mut galaxy, far);
+        let search = |id: u32| -> Option<u32> {
+            let taken = |id: u32| galaxy.systems.iter().find(|s| s.id == id).is_some_and(is_taken);
+            if taken(id) {
+                return Some(0);
+            }
+            let neighbours = |id: u32| {
+                let mut n = nearest_neighbors(&galaxy, id, 3);
+                n.extend(galaxy.systems.iter().filter(|s| nearest_neighbors(&galaxy, s.id, 3).contains(&id)).map(|s| s.id));
+                n
+            };
+            let (mut seen, mut ring) = (vec![id], vec![id]);
+            for d in 1..=galaxy.systems.len() as u32 {
+                let mut next = Vec::new();
+                for at in &ring {
+                    for n in neighbours(*at) {
+                        if taken(n) {
+                            return Some(d);
+                        }
+                        if !seen.contains(&n) {
+                            seen.push(n);
+                            next.push(n);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    return None;
+                }
+                ring = next;
+            }
+            None
+        };
+        let mut seen_far = false;
+        for s in galaxy.systems.iter().step_by(7) {
+            let want = search(s.id);
+            seen_far |= want.is_some_and(|d| d >= 3);
+            assert_eq!(hops_from_dark(&galaxy, s.id), want, "system {}", s.id);
+        }
+        assert!(seen_far, "some systems lie several jumps out");
     }
 
     /// Crowds and your own route pull it; nearer Haven pulls it too.

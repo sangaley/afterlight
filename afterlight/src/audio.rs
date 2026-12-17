@@ -70,6 +70,9 @@ impl Plugin for GameAudioPlugin {
                 update_ambient_volume,
                 hull_creak_ticker,
             ).run_if(in_state(GameState::Exploring)))
+            // Before Bevy starts what was queued (its audio runs after the
+            // transforms are propagated).
+            .add_systems(PostUpdate, gate_new_sounds.before(bevy::transform::TransformSystems::Propagate))
             .add_systems(Update, (
                 ui_click_audio,
                 notification_audio,
@@ -181,6 +184,40 @@ fn play_oneshot(commands: &mut Commands, handle: Handle<AudioSource>, volume: f3
         AudioPlayer(handle),
         PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)),
     ));
+}
+
+/// The most one-shots that start in one frame: the loudest go.
+const NEW_SOUNDS_PER_FRAME: usize = 6;
+
+/// Every sound decodes its file from the top when it starts -- a millisecond
+/// or more each -- and a fight's cook-offs and kills queued a dozen in one
+/// frame, heard or not: muted, or too far off to make out. A one-shot too
+/// quiet to hear is dropped before it starts, and past the first few in a
+/// frame the quietest are.
+fn gate_new_sounds(
+    mut commands: Commands,
+    global: Res<GlobalVolume>,
+    fresh: Query<(Entity, &PlaybackSettings), Added<AudioPlayer>>,
+) {
+    let master = master(&global);
+    let mut heard: Vec<(f32, Entity)> = Vec::new();
+    for (entity, settings) in &fresh {
+        if !matches!(settings.mode, bevy::audio::PlaybackMode::Despawn) {
+            continue;
+        }
+        let loudness = settings.volume.to_linear() * master;
+        if loudness < 0.005 {
+            commands.entity(entity).try_despawn();
+        } else {
+            heard.push((loudness, entity));
+        }
+    }
+    if heard.len() > NEW_SOUNDS_PER_FRAME {
+        heard.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, entity) in heard.drain(NEW_SOUNDS_PER_FRAME..) {
+            commands.entity(entity).try_despawn();
+        }
+    }
 }
 
 fn pick<'a>(rng: &mut impl Rng, v: &'a [Handle<AudioSource>]) -> &'a Handle<AudioSource> {
@@ -849,5 +886,25 @@ mod dread_tests {
     fn the_menu_does_not_shout() {
         assert!(MENU_VOL > 0.0, "the menu is silent again");
         assert!(MENU_VOL < AMBIENT_VOL);
+    }
+
+    /// Too quiet to hear is never started; past the first few in a frame
+    /// the quietest go; loops are left alone.
+    #[test]
+    fn only_sounds_worth_hearing_start() {
+        let mut app = App::new();
+        app.insert_resource(GlobalVolume::new(Volume::Linear(1.0)));
+        app.add_systems(Update, gate_new_sounds);
+        let shot = |app: &mut App, v: f32| app.world_mut().spawn((AudioPlayer(Handle::<AudioSource>::default()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(v)))).id();
+        let looped = app.world_mut().spawn((AudioPlayer(Handle::<AudioSource>::default()), PlaybackSettings::LOOP.with_volume(Volume::Linear(0.0)))).id();
+        let silent = shot(&mut app, 0.001);
+        let loud: Vec<Entity> = (0..NEW_SOUNDS_PER_FRAME).map(|i| shot(&mut app, 0.5 + i as f32 * 0.01)).collect();
+        let quieter: Vec<Entity> = (0..3).map(|_| shot(&mut app, 0.1)).collect();
+        app.update();
+        let w = app.world();
+        assert!(w.get_entity(looped).is_ok(), "a loop is never dropped");
+        assert!(w.get_entity(silent).is_err());
+        assert!(loud.iter().all(|e| w.get_entity(*e).is_ok()));
+        assert!(quieter.iter().all(|e| w.get_entity(*e).is_err()));
     }
 }
