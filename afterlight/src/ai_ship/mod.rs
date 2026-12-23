@@ -138,7 +138,7 @@ impl Plugin for AiShipPlugin {
             .add_systems(
                 Update,
                 (
-                    simulation::tick_world_simulation,
+                    (simulation::populate_warm_systems, simulation::tick_world_simulation).chain(),
                     (simulation::sync_simulation_entities, simulation::apply_spawn_integrity, simulation::track_live_ships).chain(),
                     // spawn_raider_waves removed — was periodically teleporting a
                     // hostile wing in right next to the player regardless of

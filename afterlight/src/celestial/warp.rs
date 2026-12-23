@@ -342,9 +342,9 @@ pub fn execute_warp_jump(
         if let Some(new_id) = streaming.loaded_system {
             crate::ai_ship::simulation::ensure_system_population(&mut sim, &galaxy_map, new_id);
         }
-        for warm_id in streaming.warm_systems.clone() {
-            crate::ai_ship::simulation::ensure_system_population(&mut sim, &galaxy_map, warm_id);
-        }
+        // The new neighbours are populated over the next frames, one a
+        // frame (ai_ship::simulation::populate_warm_systems): all at once
+        // they made the arrival frame 50+ ms.
 
         // Arrival burst. The departure end is in a system that is about to be
         // unloaded, so only this one is ever actually seen -- the jump itself
@@ -507,6 +507,12 @@ pub fn preload_warp_destination(
             let from = streaming.current_galaxy_pos;
             let (system, arrival) = plan_arrival(&galaxy_map, charge.target, |d| d.faction.is_some_and(|f| standing.attacks_player(f)), from);
             *preload = WarpPreload { target: Some(charge.target), system, arrival: Some(arrival), ..default() };
+            // Its starport's city laid out while the drive charges.
+            if let Some(def) = system.and_then(|id| galaxy_map.systems.iter().find(|s| s.id == id)) {
+                if let Some((owner, plan)) = def.faction.and_then(|f| Some((f, crate::diplomacy::stations::station_plan(f)?))) {
+                    crate::world::starport_raft::plan_ahead(def.id, owner, plan.key);
+                }
+            }
         }
         // A little way in, so a jump called off at once costs nothing.
         let due = charge.charge_timer.fraction() >= 0.12 || charge.charge_timer.duration().as_secs_f32() - charge.charge_timer.elapsed_secs() < 3.0;

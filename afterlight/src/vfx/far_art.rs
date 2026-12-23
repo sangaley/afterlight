@@ -190,6 +190,28 @@ impl Mip {
         Self { w, h, step: step as f32, px }
     }
 
+    /// An image's art shrunk, if its pixels are in memory. Plain 8-bit RGBA
+    /// is read straight from the bytes through a table (Image::get_color_at
+    /// and a pow per pixel made a capital's arrival freeze for tens of ms).
+    pub fn of_image(image: &Image) -> Option<Self> {
+        use bevy::render::render_resource::TextureFormat;
+        let data = image.data.as_ref()?;
+        let (w, h) = (image.width(), image.height());
+        let format = image.texture_descriptor.format;
+        let table: Option<&[f32; 256]> = match format {
+            TextureFormat::Rgba8UnormSrgb => Some(srgb_table()),
+            TextureFormat::Rgba8Unorm => Some(unorm_table()),
+            _ => None,
+        };
+        match table {
+            Some(t) if data.len() >= (w * h * 4) as usize => Some(Self::build(w, h, |x, y| {
+                let i = ((y * w + x) * 4) as usize;
+                LinearRgba::new(t[data[i] as usize], t[data[i + 1] as usize], t[data[i + 2] as usize], data[i + 3] as f32 / 255.0)
+            })),
+            _ => Some(Self::build(w, h, |x, y| image.get_color_at(x, y).map(|c| c.to_linear()).unwrap_or(LinearRgba::NONE))),
+        }
+    }
+
     /// The size of the art it was shrunk from, in its pixels.
     pub fn source_size(&self) -> Vec2 {
         Vec2::new(self.w as f32 * self.step, self.h as f32 * self.step)
@@ -724,6 +746,18 @@ fn mark_squares(bounds: Rect, squares: &mut HashSet<IVec2>) {
     }
 }
 
+/// An 8-bit sRGB channel in linear light, by value.
+fn srgb_table() -> &'static [f32; 256] {
+    static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::array::from_fn(|i| Color::srgb_u8(i as u8, 0, 0).to_linear().red))
+}
+
+/// An 8-bit linear channel as a fraction, by value.
+fn unorm_table() -> &'static [f32; 256] {
+    static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::array::from_fn(|i| i as f32 / 255.0))
+}
+
 /// Shrunk copies of the art that's been baked from, by image.
 #[derive(Default)]
 pub struct MipCache(HashMap<AssetId<Image>, Arc<Mip>>);
@@ -738,10 +772,7 @@ impl MipCache {
         }
         if !self.0.contains_key(&id) {
             let image = images.get(id)?;
-            image.data.as_ref()?;
-            let (w, h) = (image.width(), image.height());
-            let mip = Mip::build(w, h, |x, y| image.get_color_at(x, y).map(|c| c.to_linear()).unwrap_or(LinearRgba::NONE));
-            self.0.insert(id, Arc::new(mip));
+            self.0.insert(id, Arc::new(Mip::of_image(image)?));
         }
         self.0.get(&id)
     }
@@ -1203,6 +1234,25 @@ mod tests {
 
     fn solid(c: LinearRgba) -> Mip {
         Mip::build(4, 4, |_, _| c)
+    }
+
+    #[test]
+    fn art_read_from_its_bytes_matches_reading_it_pixel_by_pixel() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        for format in [TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm] {
+            let (w, h) = (300u32, 70u32);
+            let data: Vec<u8> = (0..w * h * 4).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+            let image = Image::new(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, data, format, RenderAssetUsages::all());
+            let fast = Mip::of_image(&image).unwrap();
+            let slow = Mip::build(w, h, |x, y| image.get_color_at(x, y).map(|c| c.to_linear()).unwrap_or(LinearRgba::NONE));
+            assert_eq!((fast.w, fast.h, fast.step), (slow.w, slow.h, slow.step));
+            for (a, b) in fast.px.iter().zip(&slow.px) {
+                for (p, q) in [(a.red, b.red), (a.green, b.green), (a.blue, b.blue), (a.alpha, b.alpha)] {
+                    assert!((p - q).abs() < 1e-4, "{format:?}: {a:?} vs {b:?}");
+                }
+            }
+        }
     }
 
     fn stamp(art: &Mip, at: Vec2, angle: f32) -> Stamp<'_> {

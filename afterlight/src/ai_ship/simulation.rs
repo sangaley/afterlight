@@ -305,6 +305,37 @@ pub fn init_world_simulation(
     info!("World simulation initialized with {} AI vessels", sim.ships.len());
 }
 
+/// Neighbouring systems not yet populated, one a frame: a jump makes up to
+/// a handful new at once, and populating them together stalled the frame
+/// you arrive on. Their cities are laid out ahead too, off the frame
+/// (world::starport_raft::plan_ahead), for the jump after.
+pub fn populate_warm_systems(
+    mut sim: ResMut<WorldSimulation>,
+    galaxy_map: Res<crate::celestial::resources::GalaxyMap>,
+    streaming: Res<crate::celestial::resources::SystemStreamingManager>,
+) {
+    if !sim.initialized || !streaming.is_changed() && streaming.warm_systems.iter().all(|w| sim.populated.contains(w)) {
+        return;
+    }
+    if streaming.is_changed() {
+        for def in galaxy_map.systems.iter().filter(|s| streaming.warm_systems.contains(&s.id)) {
+            if let Some((owner, plan)) = def.faction.and_then(|f| Some((f, crate::diplomacy::stations::station_plan(f)?))) {
+                crate::world::starport_raft::plan_ahead(def.id, owner, plan.key);
+            }
+        }
+    }
+    for &id in &streaming.warm_systems {
+        if sim.populated.contains(&id) {
+            continue;
+        }
+        ensure_system_population(&mut sim, &galaxy_map, id);
+        // A taken system is never populated: go on to the next.
+        if sim.populated.contains(&id) {
+            break;
+        }
+    }
+}
+
 /// A faction by its type name, as the test switches spell it.
 fn faction_named(name: &str) -> Option<AiShipType> {
     Some(match name {
@@ -2577,6 +2608,28 @@ mod population_tests {
             assert!(sim.fleet(kept).is_some(), "fleet {kept} went");
         }
         assert!(!sim.ships.iter().any(|s| s.fleet == 0));
+    }
+
+    /// A jump's new neighbours are populated over the frames after it, one a
+    /// frame, not all on the frame you arrive.
+    #[test]
+    fn new_neighbours_are_populated_one_a_frame() {
+        use bevy::ecs::system::RunSystemOnce;
+        let galaxy = crate::celestial::galaxy::generate_galaxy_map(42);
+        let warm: Vec<u32> = galaxy.systems.iter().filter(|s| s.id != 0 && s.faction.is_some() && !crate::narrative::front::is_taken(s)).take(3).map(|s| s.id).collect();
+        assert_eq!(warm.len(), 3);
+        let mut world = World::new();
+        let mut sim = WorldSimulation::default();
+        sim.initialized = true;
+        world.insert_resource(sim);
+        world.insert_resource(galaxy);
+        world.insert_resource(crate::celestial::resources::SystemStreamingManager { warm_systems: warm.clone(), ..default() });
+        for n in 1..=4 {
+            world.run_system_once(populate_warm_systems).unwrap();
+            let sim = world.resource::<WorldSimulation>();
+            assert_eq!(warm.iter().filter(|w| sim.populated.contains(w)).count(), n.min(3), "after frame {n}");
+        }
+        assert!(!world.resource::<WorldSimulation>().ships.is_empty());
     }
 
     /// Haven gets no visitors; any other system the same neighbours border does.

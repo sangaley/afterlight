@@ -51,6 +51,19 @@ pub fn plan(system_id: u32, owner: AiShipType, key: &'static str) -> Arc<RaftPla
     p
 }
 
+/// Lay `owner`'s city in a system out now on a background thread, if it
+/// isn't already: a capital's takes ~120 ms, which landed on the frame you
+/// arrived on. Asked for neighbours and jump targets before you get there.
+pub fn plan_ahead(system_id: u32, owner: AiShipType, key: &'static str) {
+    static ASKED: OnceLock<Mutex<std::collections::HashSet<(u32, AiShipType)>>> = OnceLock::new();
+    if !ASKED.get_or_init(Default::default).lock().map(|mut a| a.insert((system_id, owner))).unwrap_or(false) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("starport-plan".into()).spawn(move || {
+        plan(system_id, owner, key);
+    });
+}
+
 /// How far the deck under the starport reaches past its hull, in blocks.
 const DECK: i32 = 6;
 /// A collar's length, where an arm meets the deck, in blocks.

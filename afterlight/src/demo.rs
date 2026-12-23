@@ -987,6 +987,13 @@ impl Plugin for DemoPlugin {
                                 warn!("AFTERLIGHT_START_SYSTEM: no system matches {place:?}");
                                 *stage = 2;
                             }
+                            // As a real jump does while its drive charges
+                            // (celestial::warp::preload_warp_destination).
+                            if let Some(def) = target.and_then(|id| galaxy.systems.iter().find(|s| s.id == id)) {
+                                if let Some((owner, plan)) = def.faction.and_then(|f| Some((f, crate::diplomacy::stations::station_plan(f)?))) {
+                                    crate::world::starport_raft::plan_ahead(def.id, owner, plan.key);
+                                }
+                            }
                         }
                         let Some(id) = *target else { return };
                         match *stage {

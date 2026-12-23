@@ -5,10 +5,11 @@
 //! roof shell over the blocks (vfx::ship_roof) in faction paint, not the
 //! domed gunmetal painting world::raft_art makes. A city is still pictures,
 //! not blocks (Haven alone would be tens of thousands of blocks): each design
-//! is laid out once on a hidden stand-in -- its blocks' art and the very roof
-//! a ship of it would get -- its sprites are read back as stamps, and every
-//! picture of it is painted over from those stamps on a thread, the same way
-//! the far view paints a ship (vfx::far_art). The pictures keep their size and
+//! is laid out once as a stand-in -- its blocks' art and the very roof a
+//! ship of it would get, laid as data on a thread -- turned into stamps on
+//! another, and every picture of it is painted over from those stamps there,
+//! the same way the far view paints a ship (vfx::far_art). The frame only
+//! hands work over and takes results in. The pictures keep their size and
 //! their lights layer, so nothing else about the city changes.
 //!
 //! AFTERLIGHT_STATION_LOOK=painted keeps the old painting.
@@ -23,7 +24,7 @@ use super::raft_art::{BakeKey, RaftBakes};
 use crate::building::registry::ModuleRegistry;
 use crate::components::{HullLayer, HullMaterial, HullSegment, Module, ModuleType, Rotation};
 use crate::vfx::far_art::{Canvas, Mip, Stamp};
-use crate::vfx::ship_roof::{faction_paint, lay_roof, Paintwork, Scars};
+use crate::vfx::ship_roof::{faction_paint, roof_quads, Paintwork, Scars};
 
 /// Whether the city is drawn as ships are (the default) or painted.
 pub fn ship_look() -> bool {
@@ -49,9 +50,13 @@ struct LookStamp {
     z: f32,
 }
 
-/// A design laid out on a stand-in, waiting for its art to load.
+/// A design being laid out, waiting for its roof (laid on a thread) and
+/// then its art to load.
 struct Staged {
-    stand_in: Entity,
+    /// The roof, once laid.
+    roof: Arc<Mutex<Option<Vec<crate::vfx::roof_mesh::RoofQuad>>>>,
+    /// ...taken in here when it is.
+    quads: Option<Vec<crate::vfx::roof_mesh::RoofQuad>>,
     frames: u32,
     /// The block art under the roof, by path.
     blocks: Vec<(Handle<Image>, &'static str, (u8, u8, u8, u8), Vec2, f32)>,
@@ -72,7 +77,10 @@ pub struct ShipLooks {
     uncached: HashSet<AssetId<Image>>,
     /// Frames counted, for the occasional tidy.
     frame: u32,
-    mips: HashMap<AssetId<Image>, Arc<Mip>>,
+    /// Art shrunk for painting, by image: built on the painter thread.
+    mips: Arc<Mutex<HashMap<AssetId<Image>, Arc<Mip>>>>,
+    /// Looks the painter thread has turned into stamps, to be taken in.
+    laid_out: Arc<Mutex<Vec<(LookKey, Arc<Vec<LookStamp>>)>>>,
     /// Frames since the last stand-in was laid out.
     since_stage: u32,
 }
@@ -117,6 +125,12 @@ fn lower_priority() {}
 fn painter() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
     static P: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(worker("station-look-paint")))
+}
+
+/// Lays stand-ins' roofs: a capital hub's is 80k quads, ~50 ms.
+fn layer() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
+    static L: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(worker("station-look-lay")))
 }
 
 fn reader() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
@@ -229,8 +243,6 @@ fn write_cached(path: &std::path::Path, w: u32, h: u32, bytes: &[u8]) {
     }
 }
 
-/// Where the stand-in is laid out: far off anywhere a camera goes.
-const STAGE_AT: Vec3 = Vec3::new(9.0e7, 9.0e7, -50.0);
 /// Frames a stand-in waits for its art before it's read as it is.
 const MAX_WAIT: u32 = 240;
 /// Frames between stand-ins, and how many may wait at once: laying a big
@@ -340,18 +352,12 @@ fn blocks_of(key: &'static str, d: &Design, registry: &ModuleRegistry) -> (Vec<H
 
 /// Lay out looks the city wants, read back the ones whose art has loaded,
 /// and paint the city's pictures over from them.
-#[allow(clippy::too_many_arguments)]
 pub fn paint_ship_looks(
-    mut commands: Commands,
     assets: Res<AssetServer>,
     registry: Option<Res<ModuleRegistry>>,
     bakes: Option<Res<RaftBakes>>,
     mut looks: ResMut<ShipLooks>,
     mut images: ResMut<Assets<Image>>,
-    kids: Query<&Children>,
-    sprites: Query<(&Sprite, &Transform)>,
-    placed: Query<&Transform>,
-    laid: Query<&crate::vfx::roof_mesh::RoofQuads>,
 ) {
     if !ship_look() {
         return;
@@ -373,6 +379,8 @@ pub fn paint_ship_looks(
     for (handle, image) in finished {
         let _ = images.insert(&handle, image);
     }
+    let laid_out: Vec<(LookKey, Arc<Vec<LookStamp>>)> = looks.laid_out.lock().map(|mut l| l.drain(..).collect()).unwrap_or_default();
+    looks.ready.extend(laid_out);
 
     // Every picture of the city not yet painted over: from a look, if it's
     // ready; otherwise the look is asked for.
@@ -466,17 +474,23 @@ pub fn paint_ship_looks(
         looks.since_stage = 0;
         if let Some(d) = design(look.0) {
             let (hull, mods) = blocks_of(look.0, d, &registry);
-            let stand_in = commands.spawn((Transform::from_translation(STAGE_AT), Visibility::Hidden)).id();
-            let hull_refs: Vec<&HullSegment> = hull.iter().collect();
-            let mod_refs: Vec<&Module> = mods.iter().collect();
-            lay_roof(&mut commands, &assets, stand_in, (6.5, Quat::IDENTITY, 1.0), &hull_refs, &mod_refs, &Scars::default(), &paint_for(look), false);
+            let roof = Arc::new(Mutex::new(None));
+            let (into, server) = (roof.clone(), assets.clone());
+            send(layer(), Box::new(move || {
+                let hull_refs: Vec<&HullSegment> = hull.iter().collect();
+                let mod_refs: Vec<&Module> = mods.iter().collect();
+                let quads = roof_quads(&server, (6.5, Quat::IDENTITY, 1.0), &hull_refs, &mod_refs, &Scars::default(), &paint_for(look), false);
+                if let Ok(mut r) = into.lock() {
+                    *r = Some(quads);
+                }
+            }));
             // The blocks' own art under the roof: what shows through it.
             let blocks = d
                 .cells
                 .iter()
                 .map(|c| (assets.load(c.sprite), c.sprite, c.part, crate::building::grid_to_local(c.at), if c.module { 0.5 } else { 0.0 }))
                 .collect();
-            looks.staged.insert(look, Staged { stand_in, frames: 0, blocks });
+            looks.staged.insert(look, Staged { roof, quads: None, frames: 0, blocks });
         }
     }
 
@@ -484,102 +498,143 @@ pub fn paint_ship_looks(
     let keys: Vec<LookKey> = looks.staged.keys().copied().collect();
     for look in keys {
         let Some(st) = looks.staged.get_mut(&look) else { continue };
+        // Its roof first: the wait for art starts once that's laid.
+        if st.quads.is_none() {
+            st.quads = st.roof.lock().ok().and_then(|mut r| r.take());
+        }
+        let Some(quads) = st.quads.as_ref() else { continue };
         st.frames += 1;
         if st.frames < 3 {
             continue;
         }
-        // Everything laid under the stand-in, placed in its frame.
-        // The roof is laid as data on the stand-in (vfx::roof_mesh).
-        let quads: Vec<(Sprite, Transform)> = laid
-            .get(st.stand_in)
-            .map(|q| {
-                q.0.iter()
-                    .map(|q| {
-                        let sprite = Sprite { image: q.image.clone(), rect: q.rect, color: q.color, custom_size: Some(q.size), flip_x: q.flip_x, flip_y: q.flip_y, ..default() };
-                        (sprite, q.transform)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut roof: Vec<(&Sprite, Transform)> = quads.iter().map(|(s, t)| (s, *t)).collect();
-        let mut walk: Vec<(Entity, Transform)> = vec![(st.stand_in, Transform::IDENTITY)];
-        while let Some((at, frame)) = walk.pop() {
-            for k in kids.get(at).map(|c| c.iter().collect::<Vec<_>>()).unwrap_or_default() {
-                let Ok((sprite, t)) = sprites.get(k) else {
-                    if let Ok(t) = placed.get(k) {
-                        walk.push((k, frame.mul_transform(*t)));
-                    }
-                    continue;
-                };
-                let t = frame.mul_transform(*t);
-                roof.push((sprite, t));
-                walk.push((k, t));
-            }
-        }
         let default_art = Handle::<Image>::default().id();
         let loaded = |h: &Handle<Image>| h.id() == default_art || images.get(h).is_some();
-        let all_in = roof.iter().all(|(s, _)| loaded(&s.image)) && st.blocks.iter().all(|b| loaded(&b.0));
+        let all_in = quads.iter().all(|q| loaded(&q.image)) && st.blocks.iter().all(|b| loaded(&b.0));
         if !all_in && st.frames < MAX_WAIT {
             continue;
         }
         let Some(d) = design(look.0) else { continue };
         let centre = Vec2::new((d.min.x + d.max.x) as f32, (d.min.y + d.max.y) as f32) * 0.5 * CELL - Vec2::new(0.0, 33.0);
-        let mut mip_of = |h: &Handle<Image>| -> Option<Arc<Mip>> {
-            let id = h.id();
-            if id == default_art {
-                return Some(Arc::new(Mip::white()));
+        // What the stamps are cut from, copied out; the art is shrunk and
+        // the stamps made on the painter thread (reading a capital's art
+        // back here froze arrival for 30-100 ms a frame).
+        let blocks: Vec<BlockSource> = st.blocks.iter().map(|(h, _, part, at, z)| BlockSource { art: h.id(), part: *part, at: *at - centre, z: *z }).collect();
+        let roof: Vec<RoofSource> = quads
+            .iter()
+            .map(|q| RoofSource {
+                art: q.image.id(),
+                rect: q.rect,
+                size: Some(q.size),
+                scale: q.transform.scale.truncate().abs(),
+                at: q.transform.translation.truncate() - centre,
+                angle: q.transform.rotation.to_euler(EulerRot::ZYX).0,
+                flip_x: q.flip_x,
+                flip_y: q.flip_y,
+                tint: q.color.to_linear(),
+                z: 2.0 + q.transform.translation.z,
+            })
+            .collect();
+        let known: HashSet<AssetId<Image>> = looks.mips.lock().map(|m| m.keys().copied().collect()).unwrap_or_default();
+        let mut wanted: HashSet<AssetId<Image>> = HashSet::new();
+        let mut arts: Vec<(AssetId<Image>, Image)> = Vec::new();
+        for id in blocks.iter().map(|b| b.art).chain(roof.iter().map(|r| r.art)) {
+            if id == default_art || known.contains(&id) || !wanted.insert(id) {
+                continue;
             }
-            if let Some(m) = looks.mips.get(&id) {
-                return Some(m.clone());
+            if let Some(image) = images.get(id).filter(|i| i.data.is_some()) {
+                arts.push((id, image.clone()));
             }
-            let image = images.get(id)?;
-            image.data.as_ref()?;
-            let (w, h) = (image.width(), image.height());
-            let m = Arc::new(Mip::build(w, h, |x, y| image.get_color_at(x, y).map(|c| c.to_linear()).unwrap_or(LinearRgba::NONE)));
-            looks.mips.insert(id, m.clone());
-            Some(m)
-        };
-        let mut stamps: Vec<LookStamp> = Vec::new();
-        for (handle, _, part, at, z) in &st.blocks {
-            let Some(art) = mip_of(handle) else { continue };
-            let src = art.source_size();
-            let (pc, pr, pw, ph) = (part.0 as f32, part.1 as f32, part.2.max(1) as f32, part.3.max(1) as f32);
-            let rect = Rect::new(pc * src.x / pw, pr * src.y / ph, (pc + 1.0) * src.x / pw, (pr + 1.0) * src.y / ph);
-            stamps.push(LookStamp {
-                at: *at - centre,
-                angle: 0.0,
-                size: Vec2::splat(CELL),
-                rect,
-                flip_x: false,
-                flip_y: false,
-                tint: LinearRgba::WHITE,
-                art,
-                source: handle.id(),
-                z: *z,
-            });
         }
-        for (sprite, t) in &roof {
-            let Some(art) = mip_of(&sprite.image) else { continue };
-            let src = art.source_size();
-            let rect = sprite.rect.unwrap_or(Rect::new(0.0, 0.0, src.x, src.y));
-            stamps.push(LookStamp {
-                at: t.translation.truncate() - centre,
-                angle: t.rotation.to_euler(EulerRot::ZYX).0,
-                size: sprite.custom_size.unwrap_or(rect.size()) * t.scale.truncate().abs(),
-                rect,
-                flip_x: sprite.flip_x,
-                flip_y: sprite.flip_y,
-                tint: sprite.color.to_linear(),
-                art,
-                source: sprite.image.id(),
-                z: 2.0 + t.translation.z,
-            });
-        }
-        stamps.sort_by(|a, b| a.z.total_cmp(&b.z));
-        commands.entity(st.stand_in).despawn();
+        let (mips, out) = (looks.mips.clone(), looks.laid_out.clone());
+        send(painter(), Box::new(move || {
+            let stamps = lay_out_stamps(&blocks, &roof, arts, &mips, default_art);
+            if let Ok(mut o) = out.lock() {
+                o.push((look, Arc::new(stamps)));
+            }
+        }));
         looks.staged.remove(&look);
-        looks.ready.insert(look, Arc::new(stamps));
     }
+}
+
+/// A block's art under a look's roof, centred on the design.
+struct BlockSource {
+    art: AssetId<Image>,
+    part: (u8, u8, u8, u8),
+    at: Vec2,
+    z: f32,
+}
+
+/// A roof sprite of a look, centred on the design.
+struct RoofSource {
+    art: AssetId<Image>,
+    rect: Option<Rect>,
+    size: Option<Vec2>,
+    scale: Vec2,
+    at: Vec2,
+    angle: f32,
+    flip_x: bool,
+    flip_y: bool,
+    tint: LinearRgba,
+    z: f32,
+}
+
+/// A look's stamps, bottom up, from its blocks and roof: art not yet in
+/// `mips` is shrunk from `arts` and kept there. Art that never loaded is
+/// left out.
+fn lay_out_stamps(
+    blocks: &[BlockSource],
+    roof: &[RoofSource],
+    arts: Vec<(AssetId<Image>, Image)>,
+    mips: &Mutex<HashMap<AssetId<Image>, Arc<Mip>>>,
+    default_art: AssetId<Image>,
+) -> Vec<LookStamp> {
+    let made: Vec<(AssetId<Image>, Arc<Mip>)> = arts.iter().filter_map(|(id, image)| Some((*id, Arc::new(Mip::of_image(image)?)))).collect();
+    let mut have: HashMap<AssetId<Image>, Arc<Mip>> = match mips.lock() {
+        Ok(mut m) => {
+            m.extend(made.iter().cloned());
+            m.clone()
+        }
+        Err(_) => made.into_iter().collect(),
+    };
+    have.insert(default_art, Arc::new(Mip::white()));
+    let mut stamps: Vec<LookStamp> = Vec::with_capacity(blocks.len() + roof.len());
+    for b in blocks {
+        let Some(art) = have.get(&b.art).cloned() else { continue };
+        let src = art.source_size();
+        let (pc, pr, pw, ph) = (b.part.0 as f32, b.part.1 as f32, b.part.2.max(1) as f32, b.part.3.max(1) as f32);
+        let rect = Rect::new(pc * src.x / pw, pr * src.y / ph, (pc + 1.0) * src.x / pw, (pr + 1.0) * src.y / ph);
+        stamps.push(LookStamp {
+            at: b.at,
+            angle: 0.0,
+            size: Vec2::splat(CELL),
+            rect,
+            flip_x: false,
+            flip_y: false,
+            tint: LinearRgba::WHITE,
+            art,
+            source: b.art,
+            z: b.z,
+        });
+    }
+    for r in roof {
+        let Some(art) = have.get(&r.art).cloned() else { continue };
+        let src = art.source_size();
+        let rect = r.rect.unwrap_or(Rect::new(0.0, 0.0, src.x, src.y));
+        stamps.push(LookStamp {
+            at: r.at,
+            angle: r.angle,
+            size: r.size.unwrap_or(rect.size()) * r.scale,
+            rect,
+            flip_x: r.flip_x,
+            flip_y: r.flip_y,
+            tint: r.tint,
+            art,
+            source: r.art,
+            z: r.z,
+        });
+    }
+    stamps.sort_by(|a, b| a.z.total_cmp(&b.z));
+    stamps
 }
 
 /// A design's picture turned `quarter` quarter-turns, `w` x `h` pixels over
@@ -618,4 +673,44 @@ fn paint(stamps: &[LookStamp], quarter: u8, w: u32, h: u32, size: Vec2) -> Vec<u
         }
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+    fn art(px: [u8; 4]) -> Image {
+        Image::new(Extent3d { width: 2, height: 2, depth_or_array_layers: 1 }, TextureDimension::D2, px.repeat(4), TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::all())
+    }
+
+    fn roof_at(art: AssetId<Image>, z: f32) -> RoofSource {
+        RoofSource { art, rect: None, size: Some(Vec2::splat(10.0)), scale: Vec2::ONE, at: Vec2::ZERO, angle: 0.0, flip_x: false, flip_y: false, tint: LinearRgba::WHITE, z }
+    }
+
+    /// Stamps are made on the painter thread from copies of the art: bottom
+    /// up, art that never loaded left out, no art drawn as its colour, and
+    /// the shrunk art kept for the next look.
+    #[test]
+    fn a_looks_stamps_are_made_from_copies_of_its_art() {
+        let mut images = Assets::<Image>::default();
+        let red = images.add(art([255, 0, 0, 255])).id();
+        let blue = images.add(art([0, 0, 255, 255])).id();
+        let never = images.reserve_handle().id();
+        let none = Handle::<Image>::default().id();
+        let blocks = vec![BlockSource { art: red, part: (0, 0, 1, 1), at: Vec2::ZERO, z: 0.5 }];
+        let roof = vec![roof_at(blue, 2.9), roof_at(never, 2.5), roof_at(none, 2.1)];
+        let mips = Mutex::new(HashMap::new());
+        let copies = vec![(red, images.get(red).unwrap().clone()), (blue, images.get(blue).unwrap().clone())];
+        let stamps = lay_out_stamps(&blocks, &roof, copies, &mips, none);
+        let order: Vec<AssetId<Image>> = stamps.iter().map(|s| s.source).collect();
+        assert_eq!(order, vec![red, none, blue]);
+        assert_eq!(stamps[0].rect, Rect::new(0.0, 0.0, 2.0, 2.0), "a whole one-cell part");
+        assert_eq!(stamps[2].size, Vec2::splat(10.0));
+        assert!(mips.lock().unwrap().contains_key(&red) && mips.lock().unwrap().contains_key(&blue));
+        // The next look needs no copies of art already shrunk.
+        let again = lay_out_stamps(&blocks, &roof, Vec::new(), &mips, none);
+        assert_eq!(again.len(), 3);
+    }
 }

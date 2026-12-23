@@ -263,6 +263,22 @@ pub fn lay_roof(
     commands.entity(ship).try_insert(RoofQuads(roof.quads));
 }
 
+/// A roof as data alone, for no entity: what lay_roof would lay. Safe off
+/// the main thread (world::raft_look lays its stand-ins' roofs there).
+pub fn roof_quads(
+    assets: &AssetServer,
+    view: (f32, Quat, f32),
+    mine_hull: &[&HullSegment],
+    mine_modules: &[&Module],
+    scars: &Scars,
+    paint: &Paintwork,
+    wrecked: bool,
+) -> Vec<super::roof_mesh::RoofQuad> {
+    let mut roof = Roof::default();
+    lay_quads(&mut roof, assets, Entity::PLACEHOLDER, view, mine_hull, mine_modules, scars, paint, wrecked);
+    roof.quads
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lay_quads(
     commands: &mut Roof,
