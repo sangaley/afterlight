@@ -9,6 +9,7 @@ pub mod offscreen_markers;
 pub mod map;
 pub mod callouts;
 pub mod nebula;
+pub mod loading;
 
 use std::collections::{HashMap, HashSet};
 
@@ -23,6 +24,7 @@ pub struct UiPlugin;
 
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
+        app.add_plugins(loading::LoadingPlugin);
         app
             .init_resource::<pressure_overlay::FlowTrails>()
             .init_resource::<PrePauseState>()

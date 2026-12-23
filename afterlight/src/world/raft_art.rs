@@ -420,6 +420,11 @@ pub fn painted_as(key: BakeKey) -> BakeKey {
 impl RaftBakes {
     /// Every hull picture painted so far, plain and sharp, with its world
     /// size: what world::raft_look paints over.
+    /// Every picture asked for is painted (sharp ones let go of aside).
+    pub fn settled(&self) -> bool {
+        self.asked.iter().all(|k| self.done.contains_key(k)) && self.fine_asked.iter().all(|k| self.fine.contains_key(k))
+    }
+
     pub(crate) fn pictures(&self) -> impl Iterator<Item = (BakeKey, &Handle<Image>, Vec2)> {
         self.done.iter().chain(self.fine.iter()).map(|(k, (body, _, size))| (*k, body, *size))
     }

@@ -83,6 +83,38 @@ pub struct ShipLooks {
     laid_out: Arc<Mutex<Vec<(LookKey, Arc<Vec<LookStamp>>)>>>,
     /// Frames since the last stand-in was laid out.
     since_stage: u32,
+    /// Jobs out on the threads whose results aren't in yet.
+    busy: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// One job out on a thread: counted while it lives.
+struct Busy(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Busy {
+    fn new(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl ShipLooks {
+    /// Every picture of the city painted over and up, nothing waiting: what
+    /// the loading curtain (ui::loading) waits for.
+    pub fn settled(&self, bakes: &RaftBakes) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && self.queue.is_empty()
+            && self.staged.is_empty()
+            && self.done.lock().map_or(true, |d| d.is_empty())
+            && self.missed.lock().map_or(true, |m| m.is_empty())
+            && self.laid_out.lock().map_or(true, |l| l.is_empty())
+            && bakes.pictures().all(|(_, body, _)| self.painted.contains(&body.id()))
+    }
 }
 
 /// A job for one of the two background workers.
@@ -403,7 +435,7 @@ pub fn paint_ship_looks(
         // reads it back if it's there.
         if !looks.uncached.contains(&body.id()) {
             looks.painted.insert(body.id());
-            let (out, missed) = (looks.done.clone(), looks.missed.clone());
+            let (out, missed, busy) = (looks.done.clone(), looks.missed.clone(), Busy::new(&looks.busy));
             send(reader(), Box::new(move || {
                 let path = cache_path(key, w, h);
                 match path.as_ref().filter(|p| p.exists()).and_then(|p| read_cached(p, w, h)) {
@@ -418,6 +450,7 @@ pub fn paint_ship_looks(
                         }
                     }
                 }
+                drop(busy);
             }));
             continue;
         }
@@ -430,7 +463,7 @@ pub fn paint_ship_looks(
         };
         looks.painted.insert(body.id());
         looks.uncached.remove(&body.id());
-        let out = looks.done.clone();
+        let (out, busy) = (looks.done.clone(), Busy::new(&looks.busy));
         // Only a moored ship is seen in other turns (traffic, another
         // berth); a station's own arms and sections stay as built.
         let all_turns = library().contains_key(key.0);
@@ -444,6 +477,7 @@ pub fn paint_ship_looks(
             if let Ok(mut d) = out.lock() {
                 d.push((body, super::raft_art::image(w as usize, h as usize, bytes)));
             }
+            drop(busy);
             // Its other three turns too, while the stamps are here: a ship
             // seen once in one turn is often moored in another next visit,
             // and a turn missing from the cache costs a whole stand-in.
@@ -545,12 +579,13 @@ pub fn paint_ship_looks(
                 arts.push((id, image.clone()));
             }
         }
-        let (mips, out) = (looks.mips.clone(), looks.laid_out.clone());
+        let (mips, out, busy) = (looks.mips.clone(), looks.laid_out.clone(), Busy::new(&looks.busy));
         send(painter(), Box::new(move || {
             let stamps = lay_out_stamps(&blocks, &roof, arts, &mips, default_art);
             if let Ok(mut o) = out.lock() {
                 o.push((look, Arc::new(stamps)));
             }
+            drop(busy);
         }));
         looks.staged.remove(&look);
     }
