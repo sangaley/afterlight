@@ -117,6 +117,8 @@ impl Plugin for ShipPlugin {
                     in_state(GameState::StationDocked).or_else(in_state(GameState::Docked)),
                 ),
             )
+            // And the hull bar: a repair or a new plate shows at once.
+            .add_systems(Update, update_hull_integrity.run_if(in_state(GameState::StationDocked).or_else(in_state(GameState::Docked))))
             // The Power set is flight-only; this keeps PWR honest at the berth.
             .add_systems(Update, berth_power_estimate.run_if(in_state(GameState::StationDocked)))
 

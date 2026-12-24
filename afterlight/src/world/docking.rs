@@ -884,7 +884,9 @@ fn spawn_note(commands: &mut Commands, station: &str, line: &str, keys: &str) {
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                top: Val::Px(110.0),
+                // Low, over nothing: near the top it lay across whatever card
+                // was up to be read.
+                bottom: Val::Px(110.0),
                 left: Val::Percent(50.0),
                 margin: UiRect::left(Val::Px(-150.0)),
                 width: Val::Px(300.0),

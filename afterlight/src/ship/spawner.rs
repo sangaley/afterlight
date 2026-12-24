@@ -27,6 +27,7 @@ pub fn spawn_starter_ship(
     // Fresh run — stale ghosts belonged to the previous ship (their
     // sprites died with it as children of the old root).
     rebuild_queue.ghosts.clear();
+    hull_state.new_ship(&[]);
 
     // Initialize oxygen
     oxygen_state.max_oxygen = 1800.0;

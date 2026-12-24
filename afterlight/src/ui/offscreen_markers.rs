@@ -112,6 +112,55 @@ fn marker_node(centre: Vec2) -> Node {
     }
 }
 
+/// Slide a marker clear of the HUD's panels: to the near side of the panel it
+/// would sit on, toward the middle of the screen. The Abbess's mark lay under
+/// the ship sheet for a whole flight.
+fn clear_of_panels(centre: Vec2, label: &str, screen: Vec2, panels: &[Rect]) -> Vec2 {
+    // About how wide the words under the chevron come out.
+    let half = half_size(label) + 6.0;
+    let mut at = Vec2::new(centre.x.clamp(half.x, (screen.x - half.x).max(half.x)), centre.y);
+    // Twice: clear of one panel can be on the next (the radar by the sheet).
+    for panel in panels.iter().chain(panels) {
+        let over = panel.inflate_by(half);
+        if over.contains(at) {
+            at.x = if panel.center().x > screen.x / 2.0 { over.min.x } else { over.max.x };
+        }
+    }
+    at
+}
+
+/// About how much room a marker and its words take, from the middle.
+fn half_size(label: &str) -> Vec2 {
+    Vec2::new((label.chars().count() as f32 * 3.3).max(MARKER_SIZE.x / 2.0), MARKER_SIZE.y / 2.0)
+}
+
+/// Not on top of a marker already put down: up a line at a time, or down
+/// from the top half, until it's clear.
+fn apart(centre: Vec2, label: &str, placed: &mut Vec<Rect>) -> Vec2 {
+    let half = half_size(label);
+    let step = if centre.y > INSETS.top + 120.0 { -MARKER_SIZE.y } else { MARKER_SIZE.y };
+    let mut at = centre;
+    for _ in 0..8 {
+        let rect = Rect::from_center_half_size(at, half - 1.0);
+        if !placed.iter().any(|p| !p.intersect(rect).is_empty()) {
+            break;
+        }
+        at.y += step;
+    }
+    placed.push(Rect::from_center_half_size(at, half - 1.0));
+    at
+}
+
+trait InflateBy {
+    fn inflate_by(&self, by: Vec2) -> Rect;
+}
+
+impl InflateBy for Rect {
+    fn inflate_by(&self, by: Vec2) -> Rect {
+        Rect { min: self.min - by, max: self.max + by }
+    }
+}
+
 pub fn update_offscreen_markers(
     mut commands: Commands,
     camera: Query<(&Transform, &Projection), With<MainCamera>>,
@@ -129,6 +178,7 @@ pub fn update_offscreen_markers(
         Query<(Entity, &Transform, &crate::narrative::summit::StoryBeacon)>,
     ),
     ui_scale: Res<bevy::ui::UiScale>,
+    panels: Query<(&ComputedNode, &bevy::ui::UiGlobalTransform), Or<(With<super::ShipSheet>, With<super::RightColumn>, With<super::FlightToolbar>, With<crate::radar::RadarDisplay>)>>,
 ) {
     let (Ok((cam_tf, projection)), Some(window), Ok((player, player_tf))) =
         (camera.single(), windows.iter().next(), player.single())
@@ -204,6 +254,24 @@ pub fn update_offscreen_markers(
         }
     }
 
+    let panels: Vec<Rect> = panels
+        .iter()
+        .filter(|(node, _)| node.size().min_element() > 1.0)
+        .map(|(node, at)| {
+            let k = node.inverse_scale_factor();
+            Rect::from_center_size(at.translation * k, node.size() * k)
+        })
+        .collect();
+    // The story's mark first, then the rest in a steady order; whoever comes
+    // later to the same spot moves up a line.
+    let mut order: Vec<Entity> = wanted.keys().copied().collect();
+    order.sort_by_key(|e| (wanted[e].2 != STORY_COLOR, *e));
+    let mut placed: Vec<Rect> = Vec::new();
+    for entity in order {
+        let Some((centre, _, _, words)) = wanted.get_mut(&entity) else { continue };
+        *centre = apart(clear_of_panels(*centre, words, screen, &panels), words, &mut placed);
+    }
+
     for (marker_entity, marker, mut node) in &mut markers {
         let Some((centre, bearing, color, range)) = wanted.remove(&marker.target) else {
             commands.entity(marker_entity).despawn();
@@ -239,6 +307,8 @@ pub fn update_offscreen_markers(
             Text::new(range),
             TextFont { font_size: FontSize::Px(ThemeFonts::TINY.max(11.0)), ..default() },
             TextColor(color),
+            // One line: a long name broke in two in the marker's narrow box.
+            TextLayout::no_wrap(),
         )).id();
         commands
             .spawn((marker_node(centre), OffscreenMarker { target, chevron, label }))
@@ -264,6 +334,32 @@ mod tests {
     fn nothing_on_screen_gets_a_marker() {
         assert!(edge_point(Vec2::new(600.0, 300.0), SCREEN, INSETS).is_none());
         assert!(edge_point(Vec2::ZERO, SCREEN, INSETS).is_none());
+    }
+
+    /// A marker that would land on the ship sheet stops beside it, and a long
+    /// name isn't cut off by the screen's edge.
+    #[test]
+    fn a_marker_is_never_under_a_panel() {
+        let sheet = Rect::from_corners(Vec2::new(930.0, 500.0), Vec2::new(1270.0, 710.0));
+        let (pinned, _) = edge_point(Vec2::new(5000.0, 1500.0), SCREEN, INSETS).unwrap();
+        assert!(sheet.contains(pinned), "the test wants a marker on the sheet, got {pinned}");
+        let at = clear_of_panels(pinned, "Abbess Ione 12 km", SCREEN, &[sheet]);
+        assert!(at.x < sheet.min.x - 28.0 && at.y == pinned.y, "{at}");
+        let (right, _) = edge_point(Vec2::new(5000.0, 0.0), SCREEN, INSETS).unwrap();
+        assert!(clear_of_panels(right, "the Meridian 12 km", SCREEN, &[sheet]).x < right.x);
+        assert_eq!(clear_of_panels(right, "9.1 km", SCREEN, &[sheet]).y, right.y);
+    }
+
+    /// Several ships off the same way read as several markers, not a smear.
+    #[test]
+    fn markers_on_one_spot_are_spread_out() {
+        let mut placed = Vec::new();
+        let at = Vec2::new(900.0, 620.0);
+        let spots: Vec<Vec2> = ["story 21 km", "19 km", "22 km"].iter().map(|l| apart(at, l, &mut placed)).collect();
+        assert_eq!(spots[0], at, "the first one keeps its place");
+        for (i, a) in placed.iter().enumerate() {
+            assert!(placed.iter().skip(i + 1).all(|b| a.intersect(*b).is_empty()), "{spots:?}");
+        }
     }
 
     #[test]

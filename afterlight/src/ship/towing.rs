@@ -19,6 +19,7 @@ use bevy::prelude::*;
 use rand::Rng;
 
 use crate::ai_ship::components::AiShipWreck;
+use crate::ship::collision::Collider;
 use crate::components::{Module, ModuleType, Ship, ShipPhysics, Velocity, Wreck};
 use crate::events::{NotificationType, ShowNotification};
 use crate::resources::{Inventory, ItemType, NoiseState};
@@ -57,7 +58,7 @@ pub struct Towing {
 fn toggle_tow(
     keys: Res<ButtonInput<KeyCode>>,
     mut tow: ResMut<Towing>,
-    ship: Query<(&GlobalTransform, &ShipPhysics), With<Ship>>,
+    ship: Query<(&GlobalTransform, Option<&Collider>), (With<Ship>, With<ShipPhysics>)>,
     // Without<OwnedByAiShip>: the player's own beam, not anyone's. Stellar
     // Preserve hulls carry two TractorBeams each, so an unscoped count let
     // you latch a hulk with no beam aboard as long as a Preserve ship was
@@ -69,7 +70,7 @@ fn toggle_tow(
             Without<crate::ai_ship::components::OwnedByAiShip>,
         ),
     >,
-    wrecks: Query<(Entity, &GlobalTransform, &AiShipWreck)>,
+    wrecks: Query<(Entity, &GlobalTransform, &AiShipWreck, Option<&Collider>)>,
     mut notifications: MessageWriter<ShowNotification>,
 ) {
     // Y, not T: T is hold-to-free-look. Y's only other binding is build-mode
@@ -77,7 +78,7 @@ fn toggle_tow(
     if !keys.just_pressed(KeyCode::KeyY) {
         return;
     }
-    let Ok((ship_gt, _)) = ship.single() else { return };
+    let Ok((ship_gt, ship_body)) = ship.single() else { return };
 
     if tow.hulk.is_some() {
         tow.hulk = None;
@@ -107,10 +108,9 @@ fn toggle_tow(
         return;
     }
 
-    let ship_pos = ship_gt.translation().truncate();
     let nearest = wrecks
         .iter()
-        .map(|(e, gt, w)| (e, gt.translation().truncate().distance(ship_pos), w))
+        .map(|(e, gt, w, c)| (e, hull_gap((gt, c), (ship_gt, ship_body)), w))
         .filter(|(_, d, _)| *d < latch)
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -136,6 +136,17 @@ fn toggle_tow(
     }
 }
 
+/// The gap between two hulls. Counted between centres, a hulk the size of the
+/// Halyard lying alongside her was "nothing in range".
+fn hull_gap(a: (&GlobalTransform, Option<&Collider>), b: (&GlobalTransform, Option<&Collider>)) -> f32 {
+    let body = |(gt, collider): (&GlobalTransform, Option<&Collider>)| match collider {
+        Some(c) => (gt.transform_point(c.bound_center.extend(0.0)).truncate(), c.bound_radius),
+        None => (gt.translation().truncate(), 0.0),
+    };
+    let ((at, r), (bt, s)) = (body(a), body(b));
+    (at.distance(bt) - r - s).max(0.0)
+}
+
 /// Tell the player, once, that a hulk can come home whole.
 ///
 /// Nothing in the game mentioned towing. The wreck notification offers "F:
@@ -146,7 +157,7 @@ fn toggle_tow(
 /// fires once per run.
 fn hint_towing(
     tow: Res<Towing>,
-    ship: Query<&GlobalTransform, With<Ship>>,
+    ship: Query<(&GlobalTransform, Option<&Collider>), With<Ship>>,
     modules: Query<
         &Module,
         (
@@ -154,19 +165,18 @@ fn hint_towing(
             Without<crate::ai_ship::components::OwnedByAiShip>,
         ),
     >,
-    wrecks: Query<&GlobalTransform, With<AiShipWreck>>,
+    wrecks: Query<(&GlobalTransform, Option<&Collider>), With<AiShipWreck>>,
     mut notifications: MessageWriter<ShowNotification>,
     mut shown: Local<(bool, bool)>,
 ) {
     if tow.hulk.is_some() || (shown.0 && shown.1) {
         return;
     }
-    let Ok(ship_gt) = ship.single() else { return };
-    let ship_pos = ship_gt.translation().truncate();
+    let Ok((ship_gt, ship_body)) = ship.single() else { return };
 
     let in_range = wrecks
         .iter()
-        .any(|gt| gt.translation().truncate().distance(ship_pos) < LATCH_RANGE);
+        .any(|(gt, c)| hull_gap((gt, c), (ship_gt, ship_body)) < LATCH_RANGE);
     if !in_range {
         return;
     }
@@ -545,6 +555,16 @@ mod tests {
             Some(wreck),
             "a hulk well inside latch range was not picked up"
         );
+    }
+
+    /// Two big hulls nearly touching are in range, however far apart their
+    /// middles are.
+    #[test]
+    fn range_is_between_hulls_not_centres() {
+        let (a, b) = (GlobalTransform::from_xyz(0.0, 0.0, 0.0), GlobalTransform::from_xyz(3_000.0, 0.0, 0.0));
+        let body = crate::ship::collision::fit_ship_collider(&[Vec2::new(-1_300.0, 0.0), Vec2::ZERO, Vec2::new(1_300.0, 0.0)], 10.0);
+        assert!(hull_gap((&a, None), (&b, None)) > LATCH_RANGE);
+        assert!(hull_gap((&a, Some(&body)), (&b, Some(&body))) < LATCH_RANGE);
     }
 
     /// Range has to mean something, or the key is just "collect nearest wreck

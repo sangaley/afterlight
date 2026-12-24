@@ -847,7 +847,7 @@ pub fn track_jobs(
         .read()
         .filter(|d| {
             victims.get(d.entity).is_ok_and(|(s, staged)| {
-                let yours = you.is_some_and(|(p, _)| s.last_attacker == Some(p));
+                let yours = you.is_some_and(|(p, _)| s.players_kill(p));
                 if staged && !yours {
                     errand_kills.push(d.ship_type);
                 }
@@ -1445,6 +1445,20 @@ mod tests {
         app.world_mut().resource_mut::<Jobs>().push(errand(summit::ABBESS));
         app.update();
         assert_eq!(app.world().resource::<Contacts>().story.errands, 1, "ordinary work for her counted as an errand");
+    }
+
+    /// A joint fight: you hit it, an ally's round finished it. Still yours;
+    /// one you never touched isn't, nor one you hit long ago.
+    #[test]
+    fn a_kill_shared_with_an_ally_still_counts() {
+        use crate::ai_ship::components::AiShipState;
+        let mut app = app_with(vec![], 5);
+        let (you, ally) = (app.world_mut().spawn_empty().id(), app.world_mut().spawn_empty().id());
+        let hit = |ago: f32| AiShipState { last_attacker: Some(ally), since_player_hit: ago, ..default() };
+        assert!(hit(4.0).players_kill(you));
+        assert!(!hit(90.0).players_kill(you));
+        assert!(!hit(f32::INFINITY).players_kill(you));
+        assert!(AiShipState { last_attacker: Some(you), ..default() }.players_kill(you));
     }
 
     /// A strike counts only the named faction's ships, in its system.

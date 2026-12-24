@@ -2459,8 +2459,9 @@ pub struct SuitingUp;
 /// Outranks their station the way `SuitingUp` does. Someone who has just put
 /// a suit on did it because the hull is open -- sending them back to a gun is
 /// the one thing they should not do next.
+/// The cell is the hole they're on.
 #[derive(Component)]
-pub struct DamageControl;
+pub struct DamageControl(pub IVec2);
 
 /// Pressure suits racked in an airlock chamber.
 ///

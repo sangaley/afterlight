@@ -106,6 +106,9 @@ pub fn update_decompression(
     }
 }
 
+/// Air a closed compartment gets back by itself, as a fraction a second.
+const REFILL_RATE: f32 = 0.04;
+
 /// Crew in Repairing state seal breaches in their room.
 /// RepairBay modules in the same room multiply seal power.
 /// HullSeal modules provide automated breach sealing independent of crew.
@@ -143,6 +146,13 @@ pub fn seal_breach_system(
         if let Some(&room_id) = room_map.tile_to_room.get(&module.grid_position) {
             *room_seal_power.entry(room_id).or_insert(0.0) += seal.seal_rate;
         }
+    }
+
+    // A compartment that's shut again fills from the ship's own air, crew or
+    // no crew in it. Without this one stayed empty after its hole was closed,
+    // with its doors sealed on whoever had closed it.
+    for room in room_map.rooms.iter().filter(|r| r.air_level < 0.999) {
+        *room_seal_power.entry(room.id).or_insert(0.0) += REFILL_RATE;
     }
 
     if room_seal_power.is_empty() {

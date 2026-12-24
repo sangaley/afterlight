@@ -121,6 +121,9 @@ pub struct AiShipState {
     /// another AI ship's crossfire fights back against THAT ship, not
     /// reflexively the player.
     pub last_attacker: Option<Entity>,
+    /// Seconds since the player last hit it, whoever has hit it since: for
+    /// who gets the credit when it dies in a crowd (`Self::players_kill`).
+    pub since_player_hit: f32,
     /// Reinforcement aggro: when a same-faction ally within earshot calls for
     /// backup (ai_distress_system), this is set to whoever THEY'RE fighting
     /// and alert_timer counts down. The brain treats a live alert as a
@@ -135,6 +138,16 @@ pub struct AiShipState {
     pub distress_cooldown: f32,
 }
 
+impl AiShipState {
+    /// Whether the player gets the credit: theirs was the last hit, or one of
+    /// the hits in the last half minute. By the last hit alone, a joint fight
+    /// went to whichever ally's stray round landed as it died: six ships
+    /// fought, one counted.
+    pub fn players_kill(&self, player: Entity) -> bool {
+        self.last_attacker == Some(player) || self.since_player_hit < 30.0
+    }
+}
+
 impl Default for AiShipState {
     fn default() -> Self {
         Self {
@@ -146,6 +159,7 @@ impl Default for AiShipState {
             is_destroyed: false,
             last_hit_timer: 999.0,
             last_attacker: None,
+            since_player_hit: f32::INFINITY,
             alert_target: None,
             alert_timer: 0.0,
             distress_cooldown: 0.0,

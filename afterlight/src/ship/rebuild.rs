@@ -87,6 +87,13 @@ pub struct RebuildQueue {
     pub ghosts: Vec<GhostBlock>,
 }
 
+impl RebuildQueue {
+    /// Parts (not plating) shot off and not rebuilt yet.
+    pub fn parts_lost(&self) -> usize {
+        self.ghosts.iter().filter(|g| matches!(g.kind, GhostKind::Module { .. })).count()
+    }
+}
+
 /// Marker for ghost outline sprites.
 #[derive(Component)]
 pub struct RebuildGhostSprite;
@@ -218,8 +225,11 @@ pub fn record_rebuild_ghosts(
             };
 
         // One ghost per origin cell — repeated destruction of the same spot
-        // (e.g. rebuilt then shot off again) must not stack entries.
-        if queue.ghosts.iter().any(|g| g.grid_position == grid_position && g.turret == turret) {
+        // (e.g. rebuilt then shot off again) must not stack entries. A floor
+        // plate and the gun that stood on it are two blocks, though: whichever
+        // went second used to be forgotten.
+        let is_hull = matches!(kind, GhostKind::Hull { .. });
+        if queue.ghosts.iter().any(|g| g.grid_position == grid_position && g.turret == turret && matches!(g.kind, GhostKind::Hull { .. }) == is_hull) {
             continue;
         }
         let extras = module.map(|_| kept.extras(entity, turret)).filter(|x| !x.is_empty());
@@ -287,7 +297,17 @@ pub fn rebuild_rate(kind: &GhostKind, hatch: bool, crates_near: bool) -> f32 {
     rate
 }
 
-/// Idle crew reconstruct ghosts one at a time (FIFO), paying scrap up front.
+/// Which ghost the crew work on: the one already begun, then plating (it is
+/// what keeps the air in), then the oldest.
+fn next_ghost(ghosts: &[GhostBlock]) -> usize {
+    ghosts
+        .iter()
+        .position(|g| g.scrap_paid)
+        .or_else(|| ghosts.iter().position(|g| g.turret.is_none() && matches!(g.kind, GhostKind::Hull { .. })))
+        .unwrap_or(0)
+}
+
+/// Idle crew reconstruct ghosts one at a time (`next_ghost`), paying scrap up front.
 /// Runs while exploring — this is field construction, dock rebuilding stays
 /// manual in build mode.
 pub fn crew_rebuild_system(
@@ -341,7 +361,8 @@ pub fn crew_rebuild_system(
         return;
     }
 
-    let ghost = &mut queue.ghosts[0];
+    let at_work = next_ghost(&queue.ghosts);
+    let ghost = &mut queue.ghosts[at_work];
 
     // Materials up front: no scrap, no reconstruction.
     if !ghost.scrap_paid {
@@ -389,7 +410,7 @@ pub fn crew_rebuild_system(
     }
 
     // Done — respawn the block. `free: true`: it was paid for in scrap.
-    let ghost = queue.ghosts.remove(0);
+    let ghost = queue.ghosts.remove(at_work);
     match ghost.kind {
         // A turret's floor tile is the turret's, not the hull's.
         GhostKind::Hull { .. } if ghost.turret.is_some() => {
@@ -432,16 +453,31 @@ pub fn crew_rebuild_system(
     });
 }
 
-/// While docked: drop any ghost whose origin cell got built over manually.
-/// (Occupancy only rebuilds while docked, so this check is gated there.)
+/// While docked: drop any ghost that got built over manually -- a plate by a
+/// plate, a part by a part. It used to go by any block in the cell, and the
+/// floor under a lost gun is one: docking wiped every lost gun whose floor
+/// had held, and the crew never rebuilt them.
 pub fn cleanup_built_over_ghosts(
     mut commands: Commands,
-    occupancy: Res<GridOccupancy>,
+    ship_query: Query<Entity, With<Ship>>,
+    plates: Query<(&HullSegment, &ChildOf), Without<HullDestroyed>>,
+    parts: Query<(&Module, &ChildOf), Without<DestroyedModule>>,
     mut queue: ResMut<RebuildQueue>,
 ) {
+    if queue.ghosts.is_empty() {
+        return;
+    }
+    let Ok(ship) = ship_query.single() else { return };
+    let plated: std::collections::HashSet<IVec2> = plates.iter().filter(|(_, p)| p.parent() == ship).map(|(h, _)| h.grid_position).collect();
+    let fitted: std::collections::HashSet<IVec2> = parts
+        .iter()
+        .filter(|(_, p)| p.parent() == ship)
+        .flat_map(|(m, _)| GridOccupancy::cells_for(m.grid_position, m.size, m.rotation, footprints::footprint_override(m.module_type)))
+        .collect();
     queue.ghosts.retain(|ghost| {
+        let taken = if matches!(ghost.kind, GhostKind::Hull { .. }) { &plated } else { &fitted };
         // Turret ghosts are in a turret's grid, not the hull's.
-        if ghost.turret.is_none() && ghost.cells.iter().any(|c| occupancy.cells.contains_key(c)) {
+        if ghost.turret.is_none() && ghost.cells.iter().any(|c| taken.contains(c)) {
             for &sprite in &ghost.sprites {
                 commands.entity(sprite).try_despawn();
             }

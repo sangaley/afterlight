@@ -197,6 +197,12 @@ fn place_the_meridian(
     info!("ERRAND the Meridian's wreck lies {:.0} u out", spot.distance(you.translation.truncate()));
 }
 
+/// How far ahead those raiders are when you arrive: on the markers and the
+/// sensors, with time to turn to meet them. At 7 km they were on top of you.
+const RAIDERS_OUT: f32 = 24_000.0;
+/// How much tougher they are than their class, the lightest there is.
+const RAIDER_TOUGHNESS: f32 = 2.0;
+
 /// Marks the raiders the Abbess's second job sends you after.
 #[derive(Component)]
 pub struct ErrandRaider;
@@ -210,6 +216,7 @@ fn stage_errand_raiders(
     streaming: Res<crate::celestial::resources::SystemStreamingManager>,
     player: Query<&Transform, With<Ship>>,
     raiders: Query<(), With<ErrandRaider>>,
+    ports: (Res<crate::world::home_base::SystemStations>, Res<crate::diplomacy::stations::FactionStations>),
     art: (Res<crate::building::registry::ModuleRegistry>, Res<AssetServer>),
     mut staged_in: Local<Option<u32>>,
 ) {
@@ -228,15 +235,45 @@ fn stage_errand_raiders(
     }
     let Ok(you) = player.single() else { return };
     let here_pos = you.translation.truncate();
-    let ahead = (you.rotation * Vec3::X).truncate().normalize_or(Vec2::X);
+    let nose = (you.rotation * Vec3::X).truncate().normalize_or(Vec2::X);
+    let harbours = ports.0.sites.iter().map(|s| s.pos).chain(ports.1.post.filter(|p| p.0 == system).map(|p| p.1));
+    let ahead = open_side(here_pos, nose, harbours);
     let class = lightest(faction);
     for i in 0..left {
-        let at = here_pos + ahead * 7_000.0 + ahead.perp() * (i as f32 - (left as f32 - 1.0) / 2.0) * 1_800.0;
+        let at = here_pos + ahead * RAIDERS_OUT + ahead.perp() * (i as f32 - (left as f32 - 1.0) / 2.0) * 1_800.0;
         let e = crate::ai_ship::spawner::spawn_ai_ship_class(faction, class, at, &mut commands, &art.0, &art.1);
-        commands.entity(e).try_insert((ErrandRaider, StarSystemMember { system_id: system }));
+        commands.entity(e).try_insert((ErrandRaider, crate::ai_ship::spawner::Hardened(RAIDER_TOUGHNESS), StarSystemMember { system_id: system }));
     }
     *staged_in = Some(system);
     info!("ERRAND {left} raiders ({faction:?}, {class:?}) on the pilgrims' lane");
+}
+
+/// Which way to bring them in: from the far side of you to the nearest
+/// station, if there's one about. The drive leaves you nose on to it, and
+/// straight ahead was behind it: both sides shot at the station.
+fn open_side(you: Vec2, nose: Vec2, harbours: impl Iterator<Item = Vec2>) -> Vec2 {
+    harbours
+        .map(|at| you - at)
+        .filter(|away| away.length() < RAIDERS_OUT * 2.0)
+        .min_by(|a, b| a.length().total_cmp(&b.length()))
+        .and_then(|away| away.try_normalize())
+        .unwrap_or(nose)
+}
+
+/// They come for you: too far off to have you in their guns' reach, a raider
+/// with no fleet to lead it would circle where it appeared.
+fn raiders_come_in(
+    player: Query<&Transform, With<Ship>>,
+    mut raiders: Query<&mut crate::ai_ship::components::AiShipNav, (With<ErrandRaider>, Without<Ship>)>,
+) {
+    let Ok(you) = player.single() else { return };
+    let at = you.translation.truncate();
+    for mut nav in &mut raiders {
+        if nav.waypoints.len() != 1 || nav.waypoints[0].distance(at) > 500.0 {
+            nav.waypoints = vec![at];
+            nav.current_waypoint = 0;
+        }
+    }
 }
 
 /// A faction's lightest fighting class: what a new ship can take on.
@@ -394,7 +431,7 @@ impl Plugin for BeatsPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            (count_flight, run_beats, place_the_meridian, stage_errand_raiders, read_the_recorder).chain().run_if(in_state(GameState::Exploring)),
+            (count_flight, run_beats, place_the_meridian, stage_errand_raiders, raiders_come_in, read_the_recorder).chain().run_if(in_state(GameState::Exploring)),
         );
     }
 }
@@ -518,6 +555,14 @@ mod beat_tests {
         for c in crate::ai_ship::roster::roster(f).iter().filter(|c| c.role != crate::ai_ship::roster::ClassRole::Civilian) {
             assert!(blocks <= crate::ai_ship::spawner::design_blocks(f, Some(c.key)), "{light} is heavier than {}", c.key);
         }
+    }
+
+    /// They never come in with the station between you.
+    #[test]
+    fn the_raiders_come_from_the_open_side() {
+        let port = Vec2::new(6_000.0, 0.0);
+        assert_eq!(open_side(Vec2::ZERO, Vec2::X, [port, Vec2::new(0.0, 30_000.0)].into_iter()), Vec2::NEG_X);
+        assert_eq!(open_side(Vec2::ZERO, Vec2::Y, [Vec2::new(300_000.0, 0.0)].into_iter()), Vec2::Y);
     }
 
     /// Coming alongside the Meridian finishes the Abbess's third job, and the

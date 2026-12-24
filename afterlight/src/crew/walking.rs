@@ -22,12 +22,17 @@ use crate::ai_ship::components::OwnedByAiShip;
 use crate::building::{footprints, grid_to_local, local_to_grid, ShipGrid};
 use crate::components::*;
 use crate::crew::eva_salvage::EvaSalvaging;
-use crate::crew::navigation::{find_path, NavCell, NavGrid};
+use crate::crew::navigation::{find_path, find_suited_path, NavCell, NavGrid};
 
 /// World units per second. A cell is 66 units, so this is a touch under a
 /// cell a second — brisk enough not to look broken, slow enough that crossing
 /// the ship is visibly a journey.
 const CREW_WALK_SPEED: f32 = 50.0;
+
+/// How much faster they go for a suit, or to a hole in a suit. The Halyard is
+/// sixty cells end to end: at a walk, air was gone from half of her before
+/// anyone had crossed the other half.
+const CREW_RUN: f32 = 2.5;
 
 /// How close counts as standing on the waypoint.
 const ARRIVE: f32 = 3.0;
@@ -199,6 +204,10 @@ pub fn walk_engine_room_rounds(
             Without<EvaSalvaging>,
             Without<OwnedByAiShip>,
             Without<SeekingTreatment>,
+            // The next nozzle can wait: this pulled every engineer back off
+            // the hole they had been sent to.
+            Without<SuitingUp>,
+            Without<DamageControl>,
         ),
     >,
 ) {
@@ -228,7 +237,7 @@ pub fn plan_crew_paths(
     mut timer: ResMut<CrewPlanTimer>,
     navs: Query<&NavGrid>,
     crew: Query<
-        (Entity, &Transform, &ChildOf, Option<&CrewDestination>, Option<&CrewPath>),
+        (Entity, &Transform, &ChildOf, Option<&CrewDestination>, Option<&CrewPath>, Has<DamageControl>),
         (With<CrewMember>, Without<EvaSalvaging>, Without<OwnedByAiShip>),
     >,
 ) {
@@ -237,7 +246,7 @@ pub fn plan_crew_paths(
         return;
     }
 
-    for (entity, transform, parent, destination, path) in crew.iter() {
+    for (entity, transform, parent, destination, path, on_a_hole) in crew.iter() {
         let Ok(nav) = navs.get(parent.parent()) else { continue };
 
         let here = local_to_grid(transform.translation.truncate());
@@ -280,7 +289,14 @@ pub fn plan_crew_paths(
         }
 
         if here == goal {
-            commands.entity(entity).try_remove::<CrewPath>();
+            // On the tile isn't at its middle, and suits are handed out at
+            // the middle. A replan as they stepped onto it used to leave
+            // people waiting for one a stride short of the rack.
+            if transform.translation.truncate().distance(grid_to_local(goal)) > ARRIVE {
+                commands.entity(entity).try_insert(CrewPath { index: 0, cells: vec![goal], nav_version: nav.version });
+            } else {
+                commands.entity(entity).try_remove::<CrewPath>();
+            }
             continue;
         }
 
@@ -291,11 +307,16 @@ pub fn plan_crew_paths(
             continue;
         };
 
-        match find_path(nav, from, goal) {
+        let route = if on_a_hole { find_suited_path(nav, from, goal) } else { find_path(nav, from, goal) };
+        match route {
             Some(cells) => {
                 commands
                     .entity(entity)
-                    .try_insert(CrewPath { cells, index: 0, nav_version: nav.version });
+                    // On from where they are, not back to the middle of the
+                    // tile they're already on. Every block shot off replans
+                    // everyone, twice a second in a fight, and each time they
+                    // stepped back: nobody got anywhere until it stopped.
+                    .try_insert(CrewPath { index: usize::from(cells.len() > 1 && cells[0] == here), cells, nav_version: nav.version });
             }
             None => {
                 commands.entity(entity).try_remove::<CrewPath>();
@@ -310,12 +331,12 @@ pub fn walk_crew(
     mut commands: Commands,
     time: Res<Time>,
     mut crew: Query<
-        (Entity, &mut Transform, &mut CrewPath, &CrewMember),
+        (Entity, &mut Transform, &mut CrewPath, &CrewMember, Has<SuitingUp>, Has<DamageControl>),
         (Without<EvaSalvaging>, Without<OwnedByAiShip>),
     >,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut transform, mut path, member) in crew.iter_mut() {
+    for (entity, mut transform, mut path, member, fetching, on_a_hole) in crew.iter_mut() {
         // The unconscious and the panicking don't report for duty.
         if member.health <= 0.0 || member.state == CrewState::Panicking {
             continue;
@@ -340,7 +361,8 @@ pub fn walk_crew(
             continue;
         }
 
-        let step = (CREW_WALK_SPEED * dt).min(distance);
+        let pace = if fetching || on_a_hole { CREW_WALK_SPEED * CREW_RUN } else { CREW_WALK_SPEED };
+        let step = (pace * dt).min(distance);
         let dir = delta / distance;
         transform.translation.x += dir.x * step;
         transform.translation.y += dir.y * step;
@@ -502,6 +524,24 @@ mod walking_tests {
         for _ in 0..4 {
             tick(app, 0.3);
         }
+    }
+
+    /// A ship losing a block every half second replans everyone that often.
+    /// They still have to get there.
+    #[test]
+    fn replanning_all_the_time_does_not_hold_anyone_up() {
+        let mut app = test_app();
+        let (ship, crew, post) = corridor_ship(&mut app, 6);
+        settle(&mut app);
+        for i in 0..100 {
+            if i % 3 == 0 {
+                app.world_mut().get_mut::<NavGrid>(ship).unwrap().version += 1;
+            }
+            tick(&mut app, 0.1);
+        }
+        assert_eq!(crew_cell(&app, crew), post, "still walking on the spot");
+        // And all the way: suits are handed out at the middle of the tile.
+        assert!(crew_local(&app, crew).distance(grid_to_local(post)) <= ARRIVE, "stopped at the edge of the tile");
     }
 
     #[test]
@@ -1024,7 +1064,8 @@ pub fn plan_medical_errands(
     wards: Query<(&CrewFacility, &Module, &ChildOf), Without<DestroyedModule>>,
     crew: Query<
         (Entity, &CrewMember, &ChildOf, Has<SeekingTreatment>),
-        (Without<EvaSalvaging>, Without<OwnedByAiShip>),
+        // A suited hand closes the hole first; the surgery needs air too.
+        (Without<EvaSalvaging>, Without<OwnedByAiShip>, Without<DamageControl>),
     >,
 ) {
     timer.0.tick(time.delta());

@@ -129,8 +129,9 @@ fn spawn_radar_display(commands: &mut Commands) {
     commands.spawn((
         (Node {
                 position_type: PositionType::Absolute,
-                right: Val::Px(10.0),
-                bottom: Val::Px(10.0),
+                // Beside the ship sheet, not over it.
+                right: Val::Px(crate::ui::theme::Sheet::MARGIN + 340.0 + 10.0),
+                bottom: Val::Px(crate::ui::theme::Sheet::MARGIN),
                 width: Val::Px(radar_size),
                 height: Val::Px(radar_size),
                 ..default()

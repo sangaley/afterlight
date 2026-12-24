@@ -22,6 +22,7 @@ use crate::building::{footprints, local_to_grid, ShipGrid};
 use crate::components::*;
 use crate::crew::eva_salvage::EvaSalvaging;
 use crate::crew::navigation::NavGrid;
+use crate::crew::navigation::suited_reach;
 use crate::crew::walking::CrewDestination;
 use crate::events::*;
 use crate::ship::air::AirField;
@@ -95,8 +96,8 @@ pub fn plan_suit_errands(
     ships: Query<(Entity, &NavGrid), (With<Ship>, Without<OwnedByAiShip>)>,
     airlocks: Query<(&Module, &AirlockComp, &ChildOf), Without<DestroyedModule>>,
     crew: Query<
-        (Entity, &ChildOf, &Transform, Has<Suited>, Has<SuitingUp>),
-        (With<CrewMember>, Without<EvaSalvaging>, Without<OwnedByAiShip>),
+        (Entity, &ChildOf, &Transform, &CrewMember, Has<Suited>, Has<SuitingUp>, Option<&CrewDestination>),
+        (Without<EvaSalvaging>, Without<OwnedByAiShip>),
     >,
 ) {
     timer.0.tick(time.delta());
@@ -115,7 +116,7 @@ pub fn plan_suit_errands(
     ) else {
         // No lock, no suits. Anyone already told to fetch one is stood down
         // rather than left walking to a place that no longer exists.
-        for (entity, _, _, _, going) in crew.iter() {
+        for (entity, _, _, _, _, going, _) in crew.iter() {
             if going {
                 commands.entity(entity).try_remove::<SuitingUp>();
             }
@@ -123,25 +124,77 @@ pub fn plan_suit_errands(
         return;
     };
 
+    // Who can get to a locker at all. A hand shut in behind a sealed door, or
+    // too frightened to move, used to hold a suit's place for as long as the
+    // breach lasted: with a dozen like that the rack stayed full and three
+    // people fixed the ship.
+    //
+    // The locker they're already walking to if it can still be reached, else
+    // the nearest that can.
+    let route = |transform: &Transform, member: &CrewMember, bound: Option<IVec2>| {
+        if member.health <= 0.0 || member.state == CrewState::Panicking {
+            return None;
+        }
+        let here = transform.translation.truncate();
+        let from = nav.nearest_passable(crate::building::local_to_grid(here))?;
+        let mut order = at.clone();
+        order.sort_by(|a, b| {
+            let far = |c: &IVec2| crate::building::grid_to_local(*c).distance(here);
+            (Some(*b) == bound).cmp(&(Some(*a) == bound)).then(far(a).total_cmp(&far(b)))
+        });
+        order.into_iter().find(|locker| crate::crew::navigation::find_path(nav, from, *locker).is_some())
+    };
+
     // Only as many go as there are suits left: the whole crew leaving its posts
     // for a rack of a dozen is how a holed ship stopped firing.
-    let spoken_for = crew.iter().filter(|(_, parent, _, suited, going)| parent.parent() == ship && (*suited || *going)).count() as u32;
-    let mut free = racked.saturating_sub(spoken_for);
-    for (entity, parent, transform, suited, going) in crew.iter() {
+    let mut spoken_for = 0;
+    let mut fetching: Vec<(f32, Entity)> = Vec::new();
+    let mut idle: Vec<(f32, Entity, &Transform, &CrewMember)> = Vec::new();
+    for (entity, parent, transform, member, suited, going, bound) in crew.iter() {
         if parent.parent() != ship {
             continue;
         }
-        if !breached || suited {
+        let bound = bound.map(|d| d.0);
+        let locker = if going && breached && !suited { route(transform, member, bound) } else { None };
+        if going && locker.is_none() {
+            commands.entity(entity).try_remove::<SuitingUp>();
+            spoken_for += suited as u32;
+        } else if suited || going {
+            spoken_for += 1;
             if going {
-                commands.entity(entity).try_remove::<SuitingUp>();
+                let here = transform.translation.truncate();
+                fetching.push((crate::building::grid_to_local(nearest_locker(&at, here)).distance(here), entity));
             }
-            continue;
+            // The spot by the locker moves when the deck there is shot away,
+            // and the way to it can be cut: whoever was already on their way
+            // stood where they were for good.
+            if let Some(locker) = locker.filter(|l| Some(*l) != bound) {
+                commands.entity(entity).try_insert(CrewDestination(locker));
+            }
+        } else if breached {
+            let here = transform.translation.truncate();
+            idle.push((crate::building::grid_to_local(nearest_locker(&at, here)).distance(here), entity, transform, member));
         }
-        if !going && free > 0 {
+    }
+    // A lock shot away takes its suits with it. Whoever was coming for one of
+    // those goes back to work, the furthest off first: they used to stand at
+    // an empty rack for the rest of the fight.
+    fetching.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, entity) in fetching.into_iter().take(spoken_for.saturating_sub(racked) as usize) {
+        commands.entity(entity).try_remove::<SuitingUp>();
+    }
+    // The nearest first: minutes matter, and it's the shortest walk.
+    let mut free = racked.saturating_sub(spoken_for);
+    idle.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // A few tries over what's needed: a route search a hand is not free, and
+    // there's another pass in half a second.
+    for (_, entity, transform, member) in idle.into_iter().take(free as usize + 12) {
+        if free == 0 {
+            break;
+        }
+        if let Some(locker) = route(transform, member, None) {
             free -= 1;
-            commands
-                .entity(entity)
-                .try_insert((SuitingUp, CrewDestination(nearest_locker(&at, transform.translation.truncate()))));
+            commands.entity(entity).try_insert((SuitingUp, CrewDestination(locker)));
         }
     }
 }
@@ -157,6 +210,9 @@ pub fn issue_suits(
         (With<SuitingUp>, Without<OwnedByAiShip>),
     >,
     mut notifications: MessageWriter<ShowNotification>,
+    time: Res<Time>,
+    // Suited since the last notice, and when that was.
+    mut told: Local<(u32, Option<f32>)>,
 ) {
     let Ok((ship, nav)) = ships.single() else { return };
     let Some((at, racked)) = lockers(
@@ -187,13 +243,24 @@ pub fn issue_suits(
             .entity(entity)
             .try_remove::<SuitingUp>()
             .try_insert(Suited);
+        told.0 += 1;
+    }
+
+    // One notice for the lot, now and then: one a head filled the whole
+    // column and hid the ones that mattered.
+    let now = time.elapsed_secs();
+    if told.0 > 0 && told.1.is_none_or(|at| now - at >= SUIT_NOTICE_EVERY) {
+        *told = (0, Some(now));
         notifications.write(ShowNotification {
-            message: format!("{} is suited.", member.name),
+            message: format!("Crew suiting up - {worn} in suits."),
             notification_type: NotificationType::Info,
-            duration: 1.5,
+            duration: 2.5,
         });
     }
 }
+
+/// Shortest gap between two "suiting up" notices.
+const SUIT_NOTICE_EVERY: f32 = 20.0;
 
 /// Seconds a suited hand spends in good air, suit topped up, before they hang
 /// it back up.
@@ -241,7 +308,9 @@ pub fn suit_air(
             // Nothing took one off short of running it dry, so suits issued
             // for a breach or an EVA stayed on their wearers for good and the
             // airlock emptied for the rest of the run.
-            if suited && member.oxygen >= 100.0 {
+            // Not while the hull is still open: they were sent straight back
+            // for another, round and round for as long as the hole lasted.
+            if suited && member.oxygen >= 100.0 && air.vents.is_empty() {
                 let held = settled.entry(entity).or_insert(0.0);
                 *held += dt;
                 if *held >= SUIT_STOW_SECONDS {
@@ -406,6 +475,7 @@ mod suit_tests {
 
         let mut app = App::new();
         app.init_resource::<Time>();
+        app.init_resource::<AirField>();
         app.add_systems(Update, suited_damage_control);
 
         let mut cells = bevy::platform::collections::HashMap::new();
@@ -473,6 +543,142 @@ mod suit_tests {
         );
     }
 
+    /// Two locks, a suit each, two hands on their way. One lock is shot off:
+    /// one suit left, so only the nearer hand keeps going.
+    #[test]
+    fn a_lost_lock_stands_down_whoever_was_coming_for_its_suit() {
+        use crate::crew::navigation::{NavCell, NavGrid};
+        let mut app = App::new();
+        app.init_resource::<Time>();
+        app.init_resource::<AirField>();
+        app.init_resource::<SuitErrandTimer>();
+        app.add_systems(Update, plan_suit_errands);
+        app.world_mut().resource_mut::<AirField>().vents.insert(IVec2::new(9, 0), (Vec2::X, 1.0));
+        let mut cells = bevy::platform::collections::HashMap::new();
+        for x in 0..10 {
+            cells.insert(IVec2::new(x, 0), NavCell::Hallway);
+        }
+        let ship = app.world_mut().spawn((Ship, NavGrid { cells, version: 1 })).id();
+        let mut lock = |x: i32| {
+            app.world_mut()
+                .spawn((
+                    Module {
+                        module_type: ModuleType::AirlockChamber,
+                        health: 100.0,
+                        max_health: 100.0,
+                        power_consumption: 0.0,
+                        power_generation: 0.0,
+                        is_active: true,
+                        grid_position: IVec2::new(x, 0),
+                        size: IVec2::ONE,
+                        rotation: Rotation::North,
+                    },
+                    AirlockComp { suits: 1 },
+                    ChildOf(ship),
+                ))
+                .id()
+        };
+        let (_, far_lock) = (lock(0), lock(9));
+        let mut hand = |x: i32| {
+            app.world_mut()
+                .spawn((
+                    CrewMember { name: "Adeyemi".into(), health: 100.0, max_health: 100.0, oxygen: 100.0, morale: 100.0, state: CrewState::Working },
+                    Transform::from_translation(crate::building::grid_to_local(IVec2::new(x, 0)).extend(0.6)),
+                    ChildOf(ship),
+                ))
+                .id()
+        };
+        let (near, far) = (hand(2), hand(6));
+        let step = |app: &mut App| {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(0.6));
+            app.update();
+        };
+        step(&mut app);
+        assert!(app.world().get::<SuitingUp>(near).is_some() && app.world().get::<SuitingUp>(far).is_some());
+
+        app.world_mut().entity_mut(far_lock).despawn();
+        step(&mut app);
+        step(&mut app);
+        assert!(app.world().get::<SuitingUp>(near).is_some(), "the nearer hand should still get the suit");
+        assert!(app.world().get::<SuitingUp>(far).is_none(), "still waiting for a suit that's gone");
+    }
+
+    /// The playtest's killer: the plate is shot clean off, so there's no
+    /// segment left to find. The hole in the air still brings a hand, and
+    /// once it's shut they're let go.
+    #[test]
+    fn a_hole_with_no_plate_left_is_worked_until_it_is_shut() {
+        use crate::crew::navigation::{NavCell, NavGrid};
+        let mut app = App::new();
+        app.init_resource::<AirField>();
+        app.add_systems(Update, suited_damage_control);
+        let mut cells = bevy::platform::collections::HashMap::new();
+        for x in 0..4 {
+            cells.insert(IVec2::new(x, 0), NavCell::Hallway);
+        }
+        let ship = app.world_mut().spawn((Ship, NavGrid { cells, version: 1 })).id();
+        let hole = IVec2::new(4, 0);
+        {
+            let mut air = app.world_mut().resource_mut::<AirField>();
+            air.holes.insert(hole, 1.0);
+            air.vents.insert(IVec2::new(3, 0), (Vec2::X, 1.0));
+        }
+        let hand = app
+            .world_mut()
+            .spawn((
+                CrewMember { name: "Adeyemi".into(), health: 100.0, max_health: 100.0, oxygen: 100.0, morale: 100.0, state: CrewState::Working },
+                Transform::from_translation(crate::building::grid_to_local(IVec2::ZERO).extend(0.6)),
+                Suited,
+                ChildOf(ship),
+            ))
+            .id();
+        app.update();
+        assert_eq!(app.world().get::<DamageControl>(hand).map(|d| d.0), Some(hole));
+        assert_eq!(app.world().get::<CrewDestination>(hand).unwrap().0, IVec2::new(3, 0));
+        {
+            let mut air = app.world_mut().resource_mut::<AirField>();
+            air.holes.clear();
+            air.vents.clear();
+        }
+        app.update();
+        assert!(app.world().get::<DamageControl>(hand).is_none(), "still held at a hole that's shut");
+        assert_eq!(app.world().get::<CrewMember>(hand).unwrap().state, CrewState::Idle);
+    }
+
+    /// Deck beside the hole that nobody can walk to is no use: they stand as
+    /// near as they can get, through a sealed door if need be.
+    #[test]
+    fn a_hand_stands_where_they_can_actually_get() {
+        use crate::crew::navigation::{NavCell, NavGrid};
+        let mut app = App::new();
+        app.init_resource::<AirField>();
+        app.add_systems(Update, suited_damage_control);
+        // Corridor 0-1, a sealed door at 2, a room at 3-4, machinery at 5,
+        // and a pocket at 6 beside the hole.
+        let mut cells = bevy::platform::collections::HashMap::new();
+        for x in [0, 1, 3, 4, 6] {
+            cells.insert(IVec2::new(x, 0), NavCell::Hallway);
+        }
+        cells.insert(IVec2::new(2, 0), NavCell::Door { sealed: true });
+        let ship = app.world_mut().spawn((Ship, NavGrid { cells, version: 1 })).id();
+        {
+            let mut air = app.world_mut().resource_mut::<AirField>();
+            air.holes.insert(IVec2::new(7, 0), 1.0);
+            air.vents.insert(IVec2::new(6, 0), (Vec2::X, 1.0));
+        }
+        let hand = app
+            .world_mut()
+            .spawn((
+                CrewMember { name: "Adeyemi".into(), health: 100.0, max_health: 100.0, oxygen: 100.0, morale: 100.0, state: CrewState::Idle },
+                Transform::from_translation(crate::building::grid_to_local(IVec2::ZERO).extend(0.6)),
+                Suited,
+                ChildOf(ship),
+            ))
+            .id();
+        app.update();
+        assert_eq!(app.world().get::<CrewDestination>(hand).unwrap().0, IVec2::new(4, 0));
+    }
+
     /// A cell the air model has no entry for is not vacuum. Ships have gaps the
     /// room fill never reaches, and treating those as hard vacuum would quietly
     /// suffocate anyone standing in one.
@@ -503,58 +709,101 @@ pub fn suited_damage_control(
     mut commands: Commands,
     ships: Query<(Entity, &NavGrid), (With<Ship>, Without<OwnedByAiShip>)>,
     hulls: Query<(&HullSegment, &ChildOf), Without<HullDestroyed>>,
+    air: Res<AirField>,
     mut crew: Query<
-        (Entity, &Transform, &mut CrewMember, &ChildOf, Has<DamageControl>),
+        (Entity, &Transform, &mut CrewMember, &ChildOf, Option<&DamageControl>),
         (With<Suited>, Without<EvaSalvaging>, Without<OwnedByAiShip>),
     >,
+    mut spent: Query<(Entity, &mut CrewMember), (With<DamageControl>, Without<Suited>)>,
 ) {
     let Ok((ship, nav)) = ships.single() else { return };
 
-    // Open holes only. A merely dented plate is what the ordinary errand
-    // planner is for; this is the job worth pulling someone off a gun.
-    let breaches: Vec<IVec2> = hulls
-        .iter()
-        .filter(|(hull, parent)| {
-            parent.parent() == ship && hull.is_depressurized && hull.depressurization_level > 0.0
-        })
-        .map(|(hull, _)| hull.grid_position)
-        .collect();
-
-    if breaches.is_empty() {
-        for (entity, _, mut member, _, working) in crew.iter_mut() {
-            if working {
-                commands.entity(entity).try_remove::<DamageControl>();
-                member.state = CrewState::Idle;
-            }
-        }
-        return;
+    // A suit that ran dry comes off; so does the job that needed it. They
+    // were left flagged, and no station would have them again.
+    for (entity, mut member) in spent.iter_mut() {
+        commands.entity(entity).try_remove::<DamageControl>();
+        member.state = CrewState::Idle;
     }
 
-    // One hole per hand, nearest first, so they spread out instead of all
-    // walking to the same one.
-    let mut claimed: std::collections::HashSet<IVec2> = std::collections::HashSet::new();
-    for (entity, transform, mut member, parent, _) in crew.iter_mut() {
+    // The holes air is leaving by, and where to stand for each: the room side.
+    // Read from the air, not from the plating. A plate shot clean off is
+    // despawned, so going by the plates still there sent nobody to the holes
+    // that mattered most, and they stayed open for the rest of the flight.
+    let mut breaches: Vec<(IVec2, IVec2)> = Vec::new();
+    for tile in air.vents.keys() {
+        for offset in [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y] {
+            let hole = *tile + offset;
+            if air.holes.contains_key(&hole) && !breaches.iter().any(|(h, _)| *h == hole) {
+                if let Some(stand) = nav.nearest_passable(*tile) {
+                    breaches.push((hole, stand));
+                }
+            }
+        }
+    }
+    // None leaking: cracked plates out on the skin. A merely dented one is
+    // what the ordinary errand planner is for.
+    if breaches.is_empty() {
+        breaches = hulls
+            .iter()
+            .filter(|(hull, parent)| {
+                parent.parent() == ship && hull.is_depressurized && hull.depressurization_level > 0.0
+            })
+            // Stand beside the hole, not in it.
+            .filter_map(|(hull, _)| nav.nearest_passable(hull.grid_position).map(|stand| (hull.grid_position, stand)))
+            .collect();
+    }
+
+    // How many hands each hole has. Whoever is on one already keeps it.
+    let mut hands: std::collections::HashMap<IVec2, u32> = std::collections::HashMap::new();
+    for (_, _, _, parent, working) in crew.iter() {
+        if let Some(DamageControl(hole)) = working.filter(|_| parent.parent() == ship) {
+            *hands.entry(*hole).or_default() += 1;
+        }
+    }
+
+    for (entity, transform, mut member, parent, working) in crew.iter_mut() {
         if parent.parent() != ship {
             continue;
         }
+        if working.is_some_and(|w| breaches.iter().any(|(hole, _)| *hole == w.0)) {
+            continue;
+        }
         let here = local_to_grid(transform.translation.truncate());
-        let best = breaches
-            .iter()
-            .filter(|cell| !claimed.contains(*cell))
-            .filter_map(|cell| {
-                // Stand beside the hole, not in it.
-                nav.nearest_passable(*cell).map(|stand| {
-                    let d = (here - stand).abs();
-                    (d.x + d.y, *cell, stand)
+        // The nearest hole nobody is on, so they spread out; failing that,
+        // lend a hand on one that isn't crowded.
+        let nearest = |most: u32| {
+            breaches
+                .iter()
+                .filter(|(hole, _)| hands.get(hole).copied().unwrap_or(0) < most)
+                .min_by_key(|(_, stand)| {
+                    let d = (here - *stand).abs();
+                    d.x + d.y
                 })
-            })
-            .min_by_key(|(dist, _, _)| *dist);
-
-        let Some((_, hole, stand)) = best else { continue };
-        claimed.insert(hole);
+                .copied()
+        };
+        let picked = nearest(1).or_else(|| nearest(HANDS_PER_HOLE)).map(|(hole, stand)| {
+            // As near as this hand can actually get. The deck right beside a
+            // hole is often a pocket with machinery all round it: thirty hands
+            // were sent to such places and not one ever arrived.
+            let reach = nav.nearest_passable(here).map(|from| suited_reach(nav, from)).unwrap_or_default();
+            let stand = reach
+                .into_iter()
+                .filter(|c| nav.passable(*c))
+                .min_by_key(|c| ((*c - hole).length_squared(), c.x, c.y))
+                .unwrap_or(stand);
+            (hole, stand)
+        });
+        let Some((hole, stand)) = picked else {
+            if working.is_some() {
+                commands.entity(entity).try_remove::<DamageControl>();
+                member.state = CrewState::Idle;
+            }
+            continue;
+        };
+        *hands.entry(hole).or_default() += 1;
         commands
             .entity(entity)
-            .try_insert((DamageControl, CrewDestination(stand)));
+            .try_insert((DamageControl(hole), CrewDestination(stand)));
 
         // The state IS the work. crew_repair_system credits Repairing at 1.0
         // and Idle at 0.5 and skips everything else outright, and
@@ -564,6 +813,9 @@ pub fn suited_damage_control(
         member.state = CrewState::Repairing;
     }
 }
+
+/// Most hands that crowd round one hole.
+const HANDS_PER_HOLE: u32 = 3;
 
 #[cfg(test)]
 mod stow_tests {
@@ -617,5 +869,15 @@ mod stow_tests {
         let hand = suited_hand(&mut app, 20.0);
         run(&mut app, 5.0);
         assert!(app.world().get::<Suited>(hand).is_some());
+    }
+
+    /// Good air here, but the hull is still open: they keep it on.
+    #[test]
+    fn suits_stay_on_while_the_hull_is_open() {
+        let mut app = app();
+        app.world_mut().resource_mut::<AirField>().vents.insert(IVec2::new(9, 9), (Vec2::X, 1.0));
+        let hand = suited_hand(&mut app, 100.0);
+        run(&mut app, SUIT_STOW_SECONDS + 5.0);
+        assert!(app.world().get::<Suited>(hand).is_some(), "stowed with a hole still open");
     }
 }

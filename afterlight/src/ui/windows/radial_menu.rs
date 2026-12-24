@@ -14,6 +14,8 @@ pub struct RadialMenu {
     pub center: Vec2,
     pub options: Vec<RadialOption>,
     pub selected: Option<usize>,
+    /// Seconds with nothing on it pointed at.
+    pub idle: f32,
 }
 
 /// A single option in the radial menu
@@ -51,6 +53,14 @@ pub struct RadialLabel;
 const RADIAL_INNER_RADIUS: f32 = 30.0;
 const RADIAL_OUTER_RADIUS: f32 = 80.0;
 const RADIAL_LABEL_RADIUS: f32 = 55.0;
+const RADIAL_IDLE_SECONDS: f32 = 5.0;
+
+/// The menu belongs to flight: docking or pausing takes it down.
+pub fn close_radial_menu(mut commands: Commands, menus: Query<Entity, With<RadialMenu>>) {
+    for menu in &menus {
+        commands.entity(menu).try_despawn();
+    }
+}
 
 /// Spawn a radial menu at the given screen position with the given options
 pub fn spawn_radial_menu(
@@ -76,6 +86,7 @@ pub fn spawn_radial_menu(
             center,
             options: options.clone(),
             selected: None,
+            idle: 0.0,
         },
     )).id();
 
@@ -134,8 +145,10 @@ pub fn spawn_radial_menu(
 
 /// System: update radial menu based on mouse position, highlight selected slice
 pub fn update_radial_menu(
+    mut commands: Commands,
+    time: Res<Time>,
     windows: Query<&Window>,
-    mut menu_query: Query<(&mut RadialMenu, &Children)>,
+    mut menu_query: Query<(Entity, &mut RadialMenu, &Children)>,
     mut slice_query: Query<(&RadialSlice, &mut BackgroundColor)>,
     ui_scale: Res<bevy::ui::UiScale>,
 ) {
@@ -143,9 +156,16 @@ pub fn update_radial_menu(
         .and_then(|w| crate::ui::cursor_in_ui(w, &ui_scale))
     else { return };
 
-    for (mut menu, _children) in menu_query.iter_mut() {
+    for (entity, mut menu, _children) in menu_query.iter_mut() {
         let delta = cursor_pos - menu.center;
         let dist = delta.length();
+        // Gone when you move on from it, or leave it be: it sat there over
+        // the fight until something was clicked.
+        menu.idle = if menu.selected.is_some() { 0.0 } else { menu.idle + time.delta_secs() };
+        if dist > RADIAL_OUTER_RADIUS * 2.5 || menu.idle > RADIAL_IDLE_SECONDS {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
 
         if dist < RADIAL_INNER_RADIUS || dist > RADIAL_OUTER_RADIUS * 1.5 {
             menu.selected = None;

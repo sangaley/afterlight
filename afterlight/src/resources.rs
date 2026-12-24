@@ -211,8 +211,33 @@ pub struct OxygenState {
 
 #[derive(Resource, Default)]
 pub struct HullState {
+    /// What's left of the hull the ship was built with, 0..1.
     pub hull_integrity: f32,
     pub max_radiation_shielding: f32,
+    /// Every plate the ship is meant to have, by cell. A destroyed plate is
+    /// despawned, so the ones still standing can't say what is missing: the
+    /// HUD read 97% with a third of a wing gone (ship::hull).
+    pub built: std::collections::HashMap<IVec2, HullSaveData>,
+    /// Frames to leave `built` alone: a load's old plates are still there on
+    /// the frame the new ones arrive.
+    pub settling: u8,
+    /// The plates standing last frame at the dock, where one that goes was
+    /// taken off in the shipyard, not lost.
+    pub at_dock: Option<std::collections::HashSet<IVec2>>,
+}
+
+impl HullState {
+    /// Forget the last ship's plates: a new one is coming, short of `lost`.
+    pub fn new_ship(&mut self, lost: &[HullSaveData]) {
+        self.built = lost.iter().map(|p| (p.grid_position, p.clone())).collect();
+        self.settling = 3;
+        self.at_dock = None;
+    }
+
+    /// The plates that are gone, given the ones that are standing.
+    pub fn lost(&self, standing: &std::collections::HashSet<IVec2>) -> Vec<HullSaveData> {
+        self.built.iter().filter(|(cell, _)| !standing.contains(*cell)).map(|(_, plate)| plate.clone()).collect()
+    }
 }
 
 #[derive(Resource, Default)]
@@ -1731,7 +1756,7 @@ pub struct CrewSaveData {
 }
 
 /// Hull segment with material info for save/load
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct HullSaveData {
     pub grid_position: IVec2,
     pub health: f32,
@@ -1814,6 +1839,10 @@ pub struct SaveData {
     pub slot_info: SaveSlotInfo,
     pub ship: ShipBlueprint,
     pub hull_segments: Vec<HullSaveData>,
+    /// Plates shot away and not put back yet, so a loaded ship still knows
+    /// what it is missing. Empty on older saves.
+    #[serde(default)]
+    pub lost_hull: Vec<HullSaveData>,
     pub crew: Vec<CrewSaveData>,
     pub inventory: Inventory,
     pub currency: Currency,
@@ -1906,6 +1935,7 @@ impl Default for SaveData {
             },
             ship: ShipBlueprint::default(),
             hull_segments: Vec::new(),
+            lost_hull: Vec::new(),
             crew: Vec::new(),
             inventory: Inventory::default(),
             currency: Currency::default(),

@@ -750,6 +750,7 @@ pub fn process_ai_ship_damage_system(
     mut module_query: Query<(&mut Module, &GlobalTransform, &OwnedByAiShip), Without<HullSegment>>,
     mut destroyed_events: MessageWriter<AiShipDestroyed>,
     ai_ship_query: Query<(&Transform, &AiShipType, Option<&BountyTarget>), With<AiShip>>,
+    players: Query<(), (With<crate::components::Ship>, Without<AiShip>)>,
     mut commands: Commands,
 ) {
     for event in damage_events.read() {
@@ -774,6 +775,9 @@ pub fn process_ai_ship_damage_system(
         if let Some(attacker) = event.attacker {
             if counts_as_attacker(event.target, faction(event.target), attacker, faction(attacker)) {
                 state.last_attacker = Some(attacker);
+                if players.contains(attacker) {
+                    state.since_player_hit = 0.0;
+                }
             }
         }
 

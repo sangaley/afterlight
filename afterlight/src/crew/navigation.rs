@@ -81,8 +81,9 @@ impl NavGrid {
         self.get(cell).is_some_and(NavCell::passable)
     }
 
-    fn step_cost(&self, cell: IVec2) -> Option<u32> {
-        self.get(cell).filter(|c| c.passable()).map(NavCell::cost)
+    /// `suited`: a hand in a suit can work a shut door and pass it.
+    fn step_cost(&self, cell: IVec2, suited: bool) -> Option<u32> {
+        self.get(cell).filter(|c| suited || c.passable()).map(NavCell::cost)
     }
 
     /// Nearest passable cell to `from`, searched outward in rings. Used to
@@ -164,6 +165,17 @@ fn heuristic(a: IVec2, b: IVec2) -> u32 {
 /// with no way around, or a destination that is not deck at all. Callers are
 /// expected to treat that as information, not as an error.
 pub fn find_path(nav: &NavGrid, from: IVec2, to: IVec2) -> Option<Vec<IVec2>> {
+    search(nav, from, to, false)
+}
+
+/// The same for a suited hand on their way to a hole: they cycle through
+/// sealed doors. Those doors shut on every holed compartment, so without this
+/// nobody could ever reach the hole that shut them.
+pub fn find_suited_path(nav: &NavGrid, from: IVec2, to: IVec2) -> Option<Vec<IVec2>> {
+    search(nav, from, to, true)
+}
+
+fn search(nav: &NavGrid, from: IVec2, to: IVec2, suited: bool) -> Option<Vec<IVec2>> {
     if !nav.passable(from) || !nav.passable(to) {
         return None;
     }
@@ -195,7 +207,7 @@ pub fn find_path(nav: &NavGrid, from: IVec2, to: IVec2) -> Option<Vec<IVec2>> {
         }
         for offset in NEIGHBOURS {
             let next = cell + offset;
-            let Some(step) = nav.step_cost(next) else { continue };
+            let Some(step) = nav.step_cost(next, suited) else { continue };
             let next_g = g + step;
             if best_g.get(&next).is_some_and(|&best| next_g >= best) {
                 continue;
@@ -217,6 +229,15 @@ pub fn find_path(nav: &NavGrid, from: IVec2, to: IVec2) -> Option<Vec<IVec2>> {
 /// unwalkable-to.
 #[allow(dead_code)]
 pub fn reachable_from(nav: &NavGrid, from: IVec2) -> HashSet<IVec2> {
+    flood(nav, from, false)
+}
+
+/// The same for a suited hand, who can work a sealed door.
+pub fn suited_reach(nav: &NavGrid, from: IVec2) -> HashSet<IVec2> {
+    flood(nav, from, true)
+}
+
+fn flood(nav: &NavGrid, from: IVec2, suited: bool) -> HashSet<IVec2> {
     let mut seen = HashSet::new();
     if !nav.passable(from) {
         return seen;
@@ -226,7 +247,7 @@ pub fn reachable_from(nav: &NavGrid, from: IVec2) -> HashSet<IVec2> {
     while let Some(cell) = queue.pop_front() {
         for offset in NEIGHBOURS {
             let next = cell + offset;
-            if nav.passable(next) && seen.insert(next) {
+            if nav.step_cost(next, suited).is_some() && seen.insert(next) {
                 queue.push_back(next);
             }
         }
@@ -401,6 +422,8 @@ mod nav_tests {
 
         let sealed = sketch(&["==D=="]);
         assert_eq!(find_path(&sealed, IVec2::new(0, 0), IVec2::new(4, 0)), None);
+        // Unless you're suited and going to the hole behind it.
+        assert!(find_suited_path(&sealed, IVec2::new(0, 0), IVec2::new(4, 0)).is_some());
     }
 
     #[test]

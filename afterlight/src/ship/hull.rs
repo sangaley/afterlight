@@ -3,33 +3,62 @@ use crate::components::*;
 use crate::resources::*;
 use crate::events::*;
 use crate::building::rooms::RoomMap;
+use crate::states::GameState;
 
-/// Updates hull integrity tracking.
+/// Updates hull integrity tracking: what is standing, against every plate the
+/// ship was built with (`HullState::built`). In flight a plate that goes is
+/// lost and counts against it until it's put back; at the dock it was taken
+/// off in the shipyard and doesn't.
 /// Player ship only — HullSegment is shared with AI ships (same pattern as
 /// everywhere else this got missed), so this was summing every AI ship's
 /// hull in the world into the player's own HULL% stat.
 pub fn update_hull_integrity(
-    hull_query: Query<(&HullSegment, &ChildOf)>,
+    hull_query: Query<(&HullSegment, &ChildOf), Without<HullDestroyed>>,
     ship_query: Query<Entity, With<Ship>>,
     mut hull_state: ResMut<HullState>,
+    state: Option<Res<State<GameState>>>,
 ) {
     let Ok(player_ship) = ship_query.single() else { return };
+    if hull_state.settling > 0 {
+        hull_state.settling -= 1;
+        return;
+    }
+    let hull_state = &mut *hull_state;
+    let docked = state.is_some_and(|s| matches!(*s.get(), GameState::StationDocked | GameState::Docked));
+    let mut standing = docked.then(std::collections::HashSet::new);
     let mut total_health = 0.0;
-    let mut max_health = 0.0;
     let mut min_radiation_shielding = f32::MAX;
 
     for (hull, parent) in hull_query.iter() {
         if parent.parent() != player_ship { continue; }
         total_health += hull.health;
-        max_health += hull.max_health;
-
-        if hull.radiation_shielding < min_radiation_shielding {
-            min_radiation_shielding = hull.radiation_shielding;
+        let cell = hull.grid_position;
+        if hull_state.built.get(&cell).is_none_or(|p| p.max_health != hull.max_health || p.hull_layer != hull.hull_layer) {
+            hull_state.built.insert(cell, HullSaveData {
+                grid_position: cell,
+                health: hull.max_health,
+                max_health: hull.max_health,
+                radiation_shielding: hull.radiation_shielding,
+                material: hull.material,
+                hull_layer: hull.hull_layer,
+            });
         }
+        if let Some(standing) = &mut standing {
+            standing.insert(cell);
+        }
+        min_radiation_shielding = min_radiation_shielding.min(hull.radiation_shielding);
     }
 
+    if let (Some(now), Some(before)) = (&standing, &hull_state.at_dock) {
+        for gone in before.difference(now) {
+            hull_state.built.remove(gone);
+        }
+    }
+    hull_state.at_dock = standing;
+
+    let max_health: f32 = hull_state.built.values().map(|p| p.max_health).sum();
     if max_health > 0.0 {
-        hull_state.hull_integrity = total_health / max_health;
+        hull_state.hull_integrity = (total_health / max_health).min(1.0);
     }
     hull_state.max_radiation_shielding = if min_radiation_shielding == f32::MAX {
         200.0
@@ -202,5 +231,72 @@ pub fn process_hull_cascade(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    fn plate(cell: IVec2) -> HullSegment {
+        HullSegment { health: 100.0, max_health: 100.0, grid_position: cell, ..default() }
+    }
+
+    fn app(state: GameState) -> (App, Vec<Entity>) {
+        let mut app = App::new();
+        app.init_resource::<HullState>().insert_resource(State::new(state)).add_systems(Update, update_hull_integrity);
+        let ship = app.world_mut().spawn(Ship).id();
+        let plates = (0..4).map(|x| app.world_mut().spawn((plate(IVec2::new(x, 0)), ChildOf(ship))).id()).collect();
+        app.update();
+        (app, plates)
+    }
+
+    fn hull(app: &App) -> f32 {
+        app.world().resource::<HullState>().hull_integrity
+    }
+
+    /// The playtest's 97%: a plate that's gone has to show on the bar.
+    #[test]
+    fn a_lost_plate_stays_off_the_bar() {
+        let (mut app, plates) = app(GameState::Exploring);
+        assert_eq!(hull(&app), 1.0);
+        app.world_mut().entity_mut(plates[0]).despawn();
+        app.update();
+        assert_eq!(hull(&app), 0.75);
+        // Put back, it counts again.
+        let ship = app.world().get::<ChildOf>(plates[1]).unwrap().parent();
+        app.world_mut().spawn((plate(IVec2::ZERO), ChildOf(ship)));
+        app.update();
+        assert_eq!(hull(&app), 1.0);
+    }
+
+    /// A plate sold in the shipyard isn't damage; one lost before docking
+    /// still is.
+    #[test]
+    fn taking_a_plate_off_at_the_dock_is_not_damage() {
+        let (mut app, plates) = app(GameState::Exploring);
+        app.world_mut().entity_mut(plates[0]).despawn();
+        app.update();
+        app.insert_resource(State::new(GameState::StationDocked));
+        app.update();
+        assert_eq!(hull(&app), 0.75);
+        app.world_mut().entity_mut(plates[1]).despawn();
+        app.update();
+        assert!((hull(&app) - 2.0 / 3.0).abs() < 1e-4, "{}", hull(&app));
+    }
+
+    /// A loaded ship knows what it lost before the save.
+    #[test]
+    fn a_new_ship_forgets_the_old_one_but_not_its_own_holes() {
+        let (mut app, _) = app(GameState::Exploring);
+        let gone = app.world().resource::<HullState>().built[&IVec2::ZERO].clone();
+        let gone = HullSaveData { grid_position: IVec2::new(9, 9), ..gone };
+        app.world_mut().resource_mut::<HullState>().new_ship(&[gone]);
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(hull(&app), 0.8);
+        let standing = (0..4).map(|x| IVec2::new(x, 0)).collect();
+        assert_eq!(app.world().resource::<HullState>().lost(&standing).len(), 1);
     }
 }

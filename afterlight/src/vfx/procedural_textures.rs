@@ -14,6 +14,8 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 // ============================================================================
 
 const TEX_SIZE: u32 = 128;
+/// A star or planet fills the screen: at 128 its edge was a staircase.
+const DISC_SIZE: u32 = 1024;
 
 #[derive(Resource, Clone)]
 pub struct CelestialTextures {
@@ -28,8 +30,7 @@ pub struct CelestialTextures {
     pub ring: Handle<Image>,
 }
 
-fn circle_image(soft: bool) -> Image {
-    let size = TEX_SIZE;
+fn circle_image(soft: bool, size: u32) -> Image {
     let mut data = vec![0u8; (size * size * 4) as usize];
     let center = size as f32 / 2.0;
     let radius = center;
@@ -57,13 +58,16 @@ fn circle_image(soft: bool) -> Image {
         }
     }
 
-    Image::new(
+    let mut image = Image::new(
         Extent3d { width: size, height: size, depth_or_array_layers: 1 },
         TextureDimension::D2,
         data,
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
-    )
+    );
+    // Smooth, not the game's crisp pixels: these are stretched, not drawn.
+    image.sampler = bevy::image::ImageSampler::linear();
+    image
 }
 
 /// A flat ring: opaque between `INNER` and the rim, clear inside, with both
@@ -119,8 +123,8 @@ pub fn generate_celestial_textures(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let solid = images.add(circle_image(false));
-    let glow = images.add(circle_image(true));
+    let solid = images.add(circle_image(false, DISC_SIZE));
+    let glow = images.add(circle_image(true, TEX_SIZE));
     let ring = images.add(ring_image());
     commands.insert_resource(CelestialTextures { solid, glow, ring });
 }

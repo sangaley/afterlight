@@ -41,6 +41,9 @@ pub fn far_alpha(zoom: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// The Halyard's sister (narrative::beats), by name.
+const MERIDIAN_LABEL: &str = "CSS Meridian";
+
 /// What the label says: "Terran Hegemony - Warden", or the station.
 fn label_text(faction: AiShipType, class: Option<&AiShipClass>, station: bool) -> String {
     let faction_name = crate::ai_ship::components::faction_display_name(faction);
@@ -62,10 +65,10 @@ fn label_colour(faction: AiShipType) -> Color {
 #[allow(clippy::type_complexity)]
 pub fn attach_far_view(
     mut commands: Commands,
-    ships: Query<(Entity, &AiShipType, Option<&AiShipClass>, Has<crate::diplomacy::FactionStation>), (With<AiShip>, Without<FarView>)>,
+    ships: Query<(Entity, &AiShipType, Option<&AiShipClass>, Has<crate::diplomacy::FactionStation>, Has<crate::narrative::beats::Meridian>), (With<AiShip>, Without<FarView>)>,
 ) {
-    for (ship, &faction, class, station) in ships.iter() {
-        let text = label_text(faction, class, station);
+    for (ship, &faction, class, station, meridian) in ships.iter() {
+        let text = if meridian { MERIDIAN_LABEL.to_string() } else { label_text(faction, class, station) };
         let label = commands
             .spawn((
                 Text2d::new(text.clone()),
@@ -98,7 +101,7 @@ pub fn label_ships(
     mut next: Local<f32>,
     sim: Res<crate::ai_ship::components::WorldSimulation>,
     field: Res<crate::ai_ship::awareness::Battlefield>,
-    ships: Query<(Entity, &FarView, &AiShipType, Option<&AiShipClass>, Option<&crate::ai_ship::fleet::FleetMember>, Has<crate::diplomacy::FactionStation>, &crate::ai_ship::components::AiShipState)>,
+    ships: Query<(Entity, &FarView, &AiShipType, Option<&AiShipClass>, Option<&crate::ai_ship::fleet::FleetMember>, Has<crate::diplomacy::FactionStation>, &crate::ai_ship::components::AiShipState, Has<crate::narrative::beats::Meridian>)>,
     mut texts: Query<&mut Text2d>,
     children: Query<&Children>,
 ) {
@@ -106,13 +109,15 @@ pub fn label_ships(
         return;
     }
     *next = time.elapsed_secs() + 1.0;
-    for (ship, view, faction, class, member, station, state) in ships.iter() {
+    for (ship, view, faction, class, member, station, state, meridian) in ships.iter() {
         let trader = member.and_then(|m| sim.fleet(m.fleet)).filter(|f| f.trade.is_some());
         let line = match trader {
             Some(fleet) => {
                 let name = class.and_then(|c| crate::ai_ship::roster::find(*faction, c.0)).map(|c| c.name);
                 crate::ai_ship::traffic::trader_label(fleet, name)
             }
+            // She wears a hauler's hull, but she isn't theirs.
+            None if meridian => MERIDIAN_LABEL.to_string(),
             None => label_text(*faction, class, station),
         };
         let line = condition_text(line, state.is_destroyed, field.hulls.get(&ship).map(|h| h.blocks_left()));

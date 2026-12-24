@@ -213,7 +213,7 @@ pub fn trace_air(
     mut since: Local<f32>,
     air: Res<AirField>,
     room_map: Res<RoomMap>,
-    crew: Query<(&Transform, &CrewMember, Has<crate::components::Suited>), Without<crate::ai_ship::components::OwnedByAiShip>>,
+    crew: Query<(&Transform, &CrewMember, Has<crate::components::Suited>, Has<crate::components::SuitingUp>, Option<&crate::components::DamageControl>, Option<&crate::crew::walking::CrewDestination>, Option<&crate::crew::walking::CrewPath>), Without<crate::ai_ship::components::OwnedByAiShip>>,
     mut deaths: MessageReader<CrewDied>,
     mut died: Local<std::collections::BTreeMap<&'static str, u32>>,
 ) {
@@ -227,13 +227,23 @@ pub fn trace_air(
     *since = 0.0;
     let mut in_room: HashMap<usize, u32> = HashMap::default();
     let (mut alive, mut suited, mut thin_air, mut outside) = (0, 0, 0, 0);
-    for (transform, member, suit) in crew.iter() {
+    let (mut going, mut sent, mut there) = (0, 0, 0);
+    for (transform, member, suit, suiting, hole, post, path) in crew.iter() {
         if member.health <= 0.0 {
             continue;
         }
         alive += 1;
         suited += suit as u32;
         let cell = local_to_grid(transform.translation.truncate());
+        if let (Some(hole), Some(post)) = (hole, post) {
+            info!("HOLE {} for {} at {cell}, stand {}, {:?}, {} left to walk, open {:?}", hole.0, member.name, post.0, member.state, path.map_or(0, |p| p.cells.len() - p.index), air.holes.get(&hole.0));
+        }
+        if suiting {
+            info!("SUIT for {} at {cell}, bound {:?}, {:?}, {} left to walk", member.name, post.map(|p| p.0), member.state, path.map_or(0, |p| p.cells.len() - p.index));
+        }
+        going += suiting as u32;
+        sent += hole.is_some() as u32;
+        there += (hole.is_some() && post.is_some_and(|p| p.0 == cell)) as u32;
         match room_map.tile_to_room.get(&cell) {
             Some(room) => *in_room.entry(*room).or_insert(0) += 1,
             None => outside += 1,
@@ -248,8 +258,8 @@ pub fn trace_air(
     rooms.sort_by_key(|r| std::cmp::Reverse(r.0));
     let top: Vec<String> = rooms.iter().take(6).map(|r| format!("{} tiles {:.2} air {} crew{}", r.0, r.1, r.2, if r.3 { " HOLED" } else { "" })).collect();
     info!(
-        "AIR player: {} rooms, {} holes, {} crew ({} suited, {} in thin air, {} not in a room), dead {:?} | {}",
-        rooms.len(), air.holes.len(), alive, suited, thin_air, outside, *died, top.join("; ")
+        "AIR player: {} rooms, {} holes ({} tiles leaking), {} crew ({} suited, {going} fetching one, {sent} on a hole, {there} of them there, {} in thin air, {} not in a room), dead {:?} | {}",
+        rooms.len(), air.holes.len(), air.vents.len(), alive, suited, thin_air, outside, *died, top.join("; ")
     );
 }
 

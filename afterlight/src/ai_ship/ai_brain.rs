@@ -151,6 +151,7 @@ pub fn ai_brain_system(
         }
 
         state.last_hit_timer += 0.25;
+        state.since_player_hit += 0.25;
 
         if state.is_destroyed {
             *behavior = AiShipBehavior::Dead;

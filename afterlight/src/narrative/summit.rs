@@ -483,6 +483,12 @@ fn hail_from_the_silence(
     // comm panel redraws on that).
     if contacts.summit.hailed || contacts.summit.commissioned {
         *waited = 0.0;
+        // You've already been to see her: a call still waiting for training to
+        // end told you to go and meet someone you had just met.
+        let title = &data().hail.title;
+        if contacts.summit.commissioned && queue.pending.iter().any(|(t, _)| t == title) {
+            queue.pending.retain(|(t, _)| t != title);
+        }
         return;
     }
     *waited += time.delta_secs();
@@ -782,6 +788,28 @@ impl Plugin for SummitPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Meeting the Abbess takes back her unread call, and nobody else's card.
+    #[test]
+    fn the_hail_is_dropped_once_you_have_met_her() {
+        let mut app = App::new();
+        let mut c = Contacts::default();
+        c.summit.hailed = true;
+        app.init_resource::<Time>().insert_resource(crate::celestial::galaxy::generate_galaxy_map(42)).init_resource::<LogQueue>().insert_resource(c);
+        app.add_systems(Update, hail_from_the_silence);
+        {
+            let mut q = app.world_mut().resource_mut::<LogQueue>();
+            q.push(data().hail.title.clone(), "come and see me".into());
+            q.push("another".into(), "log".into());
+        }
+        app.update();
+        assert_eq!(app.world().resource::<LogQueue>().pending.len(), 2);
+        app.world_mut().resource_mut::<Contacts>().summit.commissioned = true;
+        app.update();
+        let left = &app.world().resource::<LogQueue>().pending;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, "another");
+    }
     use crate::diplomacy::contacts::ContactRole;
 
     /// Every step this build plays must be written, held by a story contact

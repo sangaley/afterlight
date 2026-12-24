@@ -80,6 +80,7 @@ impl Plugin for AiShipPlugin {
         );
         // A system changing hands moves its fleets (celestial::territory).
         app.add_systems(Update, simulation::fleets_change_hands);
+        app.add_systems(Update, spawner::harden);
         // Far ships drawn as pictures of their designs, until they materialise.
         app.init_resource::<preview::PreviewImages>().add_systems(
             Update,

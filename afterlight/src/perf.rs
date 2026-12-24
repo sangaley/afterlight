@@ -177,6 +177,11 @@ fn churn_player_blocks(
     if state.elapsed < state.warmup {
         return;
     }
+    // AFTERLIGHT_PERF_CHURN_FOR=<seconds>: then stop, to watch the ship recover.
+    let stop = std::env::var("AFTERLIGHT_PERF_CHURN_FOR").ok().and_then(|v| v.parse::<f32>().ok());
+    if stop.is_some_and(|s| state.elapsed > state.warmup + s) {
+        return;
+    }
     let Ok(children) = player.single() else { return };
     *owed += churn_rate() * time.delta_secs();
     while *owed >= 1.0 {

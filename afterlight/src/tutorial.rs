@@ -54,6 +54,9 @@ pub enum Advance {
     Crew,      // opened the crew menu
 }
 
+/// How much tougher the training raider is than its class.
+const TUTORIAL_ENEMY_TOUGHNESS: f32 = 4.0;
+
 /// How far off the player's bow the training raider spawns. Off-screen at the
 /// default zoom (~±1150 x ±650 world units visible) so it can't just be seen,
 /// but well inside the starter RadarArray's 2500-unit ping range so a scan
@@ -337,7 +340,9 @@ fn spawn_tutorial_enemy(
         &registry,
         &asset_server,
     );
-    commands.entity(enemy).insert(TutorialEnemy);
+    // A skiff this light came apart in one salvo, two seconds in: there was
+    // no fight to learn from.
+    commands.entity(enemy).insert((TutorialEnemy, spawner::Hardened(TUTORIAL_ENEMY_TOUGHNESS)));
     tutorial.enemy = Some(enemy);
     tutorial.enemy_spawned = true;
 
@@ -363,12 +368,9 @@ fn tame_tutorial_enemy(
     let Some(enemy) = tutorial.enemy else {
         return;
     };
-    let Ok(children) = children_q.get(enemy) else {
-        return;
-    };
-
+    // Down to the turrets: its guns stand on those, not on the hull.
     let mut tamed_any = false;
-    for child in children.iter() {
+    for child in children_q.iter_descendants(enemy) {
         if let Ok(mut weapon) = weapon_q.get_mut(child) {
             weapon.range = weapon.range.min(TUTORIAL_ENEMY_RANGE);
             tamed_any = true;

@@ -188,6 +188,8 @@ impl Plugin for UiPlugin {
                     windows::radial_menu::radial_menu_input,
                 ).run_if(in_state(GameState::Exploring)),
             )
+            .add_systems(OnExit(GameState::Exploring), windows::radial_menu::close_radial_menu)
+            .add_systems(Update, refresh_dock_ship.run_if(in_state(GameState::Docked).or_else(in_state(GameState::StationDocked))))
             // Inspection & customization — the window is opened while docked/building,
             // so its buttons must stay responsive in both StationDocked and Exploring
             // (it can be left open across the undock transition).
@@ -805,7 +807,7 @@ fn hide_hud_while_building(
 
 /// The bottom-right column: the guns sheet over the title block.
 #[derive(Component)]
-struct ShipSheet;
+pub(crate) struct ShipSheet;
 
 /// Shut the station's own windows when the ship leaves.
 ///
@@ -2245,7 +2247,9 @@ fn handle_game_event_notifications(
     // venting its own compartments read out as "Wren taking damage!" --
     // names nobody aboard has, about people the player was shooting at.
     crew_query: Query<&CrewMember, Without<crate::ai_ship::components::OwnedByAiShip>>,
-    weapon_query: Query<&Weapon>,
+    // Our guns only: an enemy shooting itself dry warned us of low ammo with
+    // our own racks nearly full.
+    weapon_query: Query<&Weapon, Without<crate::ai_ship::components::OwnedByAiShip>>,
     mut notifications: MessageWriter<ShowNotification>,
     mut low_ammo_warned: Local<bool>,
     time: Res<Time>,
@@ -3255,6 +3259,7 @@ fn game_over_input(
 fn spawn_pause_menu(
     mut commands: Commands,
     depth_state: Res<DepthState>,
+    local: (Res<crate::world::home_base::SystemStations>, Query<&Transform, With<Ship>>),
     power_state: Res<PowerState>,
     oxygen_state: Res<OxygenState>,
     hull_state: Res<HullState>,
@@ -3321,6 +3326,7 @@ fn spawn_pause_menu(
         PauseMenuOverlay,
     )).with_children(|parent| {
         let hull_pct = (hull_state.hull_integrity * 100.0) as i32;
+        let range = local.1.single().ok().and_then(|t| local.0.local_range(t.translation.truncate())).unwrap_or(depth_state.current_depth);
         parent.spawn(Node {
             position_type: PositionType::Absolute,
             left: Val::Px(60.0),
@@ -3331,8 +3337,8 @@ fn spawn_pause_menu(
         }).with_children(|t| {
             t.spawn((Text::new("PAUSED"), TextFont { font_size: FontSize::Px(28.0), ..default() }, TextColor(ThemeColors::TEXT_PRIMARY)));
             t.spawn((Text::new(format!(
-                "{} from Haven - hull {}% - power {:.0}/{:.0} - everything holds still",
-                format_range_km(depth_state.current_depth), hull_pct,
+                "{} from the nearest station - hull {}% - power {:.0}/{:.0} - everything holds still",
+                format_range_km(range), hull_pct,
                 power_state.total_power_consumption, power_state.total_power_generation,
             )), TextFont { font_size: FontSize::Px(ThemeFonts::CAPTION), ..default() }, TextColor(Sheet::LABEL)));
         });
@@ -3708,7 +3714,17 @@ fn repair_priority(category: ModuleCategory) -> u8 {
 }
 
 /// The Repair Modules row: what the credits on hand will buy.
-fn repair_modules_row(damage: f32, credits: u32, rate: f32) -> String {
+/// `lost` parts are gone altogether, which mending can't undo.
+fn repair_modules_row(damage: f32, credits: u32, rate: f32, lost: usize) -> String {
+    let row = mend_modules_row(damage, credits, rate);
+    match lost {
+        0 => row,
+        1 => format!("{row}. 1 part shot off: the crew rebuild it from scrap in flight"),
+        n => format!("{row}. {n} parts shot off: the crew rebuild them from scrap in flight"),
+    }
+}
+
+fn mend_modules_row(damage: f32, credits: u32, rate: f32) -> String {
     let full = damage * rate;
     if damage < 0.1 {
         "All modules at full health".to_string()
@@ -4352,13 +4368,17 @@ fn spawn_docking_menu(
                                 }
                             });
                         };
-                        let pct = |v: f32| format!("{:.0}%", v * 100.0);
-                        card(side, "Your ship", vec![
-                            (format!("Hull       {}", pct(hull_state.hull_integrity)), if hull_state.hull_integrity < 0.5 { theme::ThemeColors::ACCENT_RED } else { theme::ThemeColors::ACCENT_GREEN }),
-                            (format!("Fuel       {:.0} / {:.0}", fuel_state.current_fuel, fuel_state.max_fuel), theme::ThemeColors::ACCENT_ORANGE),
-                            (format!("Oxygen     {:.0} / {:.0}", oxygen_state.current_oxygen, oxygen_state.max_oxygen), theme::ThemeColors::ACCENT_CYAN),
-                            (format!("Crew       {} / {}", crew_count, staffing_state.total_berths), theme::ThemeColors::TEXT_PRIMARY),
-                        ]);
+                        side.spawn((
+                            Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(3.0), padding: UiRect::axes(Val::Px(2.0), Val::Px(8.0)), border: UiRect::top(Val::Px(1.0)), ..default() },
+                            BorderColor::all(theme::Sheet::RULE),
+                        )).with_children(|c| {
+                            c.spawn(caption("YOUR SHIP".to_string()));
+                            // Kept current by refresh_dock_ship: what you've
+                            // just bought shows here at once.
+                            for (i, (line, color)) in dock_ship_lines(&hull_state, &fuel_state, &oxygen_state, crew_count, staffing_state.total_berths as usize).into_iter().enumerate() {
+                                c.spawn((Text::new(line), TextFont { font_size: FontSize::Px(theme::ThemeFonts::BODY_SMALL), ..default() }, TextColor(color), DockShipLine(i)));
+                            }
+                        });
                         // Filled by diplomacy::dock_tabs::refresh_dock_hold, so
                         // what you buy or are handed shows straight away.
                         side.spawn((
@@ -4393,6 +4413,43 @@ fn spawn_docking_menu(
             });
         });
     });
+}
+
+/// One line of the docking window's "Your ship".
+#[derive(Component)]
+struct DockShipLine(usize);
+
+fn dock_ship_lines(hull: &HullState, fuel: &FuelState, oxygen: &OxygenState, crew: usize, berths: usize) -> [(String, Color); 4] {
+    use theme::ThemeColors as C;
+    [
+        (format!("Hull       {:.0}%", hull.hull_integrity * 100.0), if hull.hull_integrity < 0.5 { C::ACCENT_RED } else { C::ACCENT_GREEN }),
+        (format!("Fuel       {:.0} / {:.0}", fuel.current_fuel, fuel.max_fuel), C::ACCENT_ORANGE),
+        (format!("Oxygen     {:.0} / {:.0}", oxygen.current_oxygen, oxygen.max_oxygen), C::ACCENT_CYAN),
+        (format!("Crew       {crew} / {berths}"), C::TEXT_PRIMARY),
+    ]
+}
+
+/// They were written once as the window opened: a full tank just paid for
+/// still read as the empty one.
+fn refresh_dock_ship(
+    hull: Res<HullState>,
+    fuel: Res<FuelState>,
+    oxygen: Res<OxygenState>,
+    staffing: Res<StaffingState>,
+    crew: Query<&CrewMember, Without<crate::ai_ship::components::OwnedByAiShip>>,
+    mut lines: Query<(&DockShipLine, &mut Text, &mut TextColor)>,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let now = dock_ship_lines(&hull, &fuel, &oxygen, crew.iter().count(), staffing.total_berths as usize);
+    for (line, mut text, mut color) in &mut lines {
+        let (words, tint) = &now[line.0];
+        if text.0 != *words {
+            text.0.clone_from(words);
+        }
+        color.set_if_neq(TextColor(*tint));
+    }
 }
 
 /// A service card's first line: its name, and its price when it has one.
@@ -4529,7 +4586,12 @@ fn despawn_docking_menu(
 fn docking_menu_input(
     // Bevy caps a system at 16 params and this one was exactly at it, so the
     // additions are grouped -- same trick `econ_state` below already uses.
-    crew_art: (Res<AssetServer>, Res<crate::crew::animation::CrewAtlases>),
+    crew_art: (
+        Res<AssetServer>,
+        Res<crate::crew::animation::CrewAtlases>,
+        MessageWriter<PlaceHullRequest>,
+        Res<crate::ship::rebuild::RebuildQueue>,
+    ),
     keyboard: Res<ButtonInput<KeyCode>>,
     mut commands: Commands,
     mut menu_query: Query<(&mut DockingMenuSelection, Option<&DockTabState>), With<DockingOverlay>>,
@@ -4561,7 +4623,7 @@ fn docking_menu_input(
         Res<crate::celestial::resources::GalaxyMap>,
     ),
 ) {
-    let (assets, crew_atlases) = crew_art;
+    let (assets, crew_atlases, mut plating, rebuild) = crew_art;
     let (mut market, stations, galaxy) = world_ctx;
     let (mut hull_state, mut oxygen_state, mut fuel_state, mut currency, mut inventory) = econ_state;
 
@@ -4670,6 +4732,18 @@ fn docking_menu_input(
                             segment.health = segment.max_health;
                             segment.is_depressurized = false;
                             segment.depressurization_level = 0.0;
+                        }
+                        // And put back the plates that are gone: the bill was
+                        // for them too, and the holes are what's killing people.
+                        if let Some(standing) = hull_state.at_dock.clone() {
+                            for plate in hull_state.lost(&standing) {
+                                plating.write(PlaceHullRequest {
+                                    layer: plate.hull_layer,
+                                    material: plate.material,
+                                    grid_position: plate.grid_position,
+                                    free: true,
+                                });
+                            }
                         }
                         let message = if scrap_used > 0 {
                             format!("Hull repaired! Used {} ScrapMetal (-{}c)", scrap_used, cost)
@@ -5162,7 +5236,7 @@ fn docking_menu_input(
             // Say what pressing it will do. Short of the full bill it spends
             // everything on hand, and without this the first a captain knew
             // of that was the wallet reading zero.
-            repair_modules_row(total_module_damage, currency.credits, MODULE_REPAIR_RATE * crate::world::station_types::scarcity_at(station_idx, &galaxy))
+            repair_modules_row(total_module_damage, currency.credits, MODULE_REPAIR_RATE * crate::world::station_types::scarcity_at(station_idx, &galaxy), rebuild.parts_lost())
         }, {
             let mut total_module_damage = 0.0f32;
             for module in module_query.iter() {
@@ -5765,9 +5839,10 @@ mod module_repair_tests {
     /// Short of the full bill, the row says the whole balance goes.
     #[test]
     fn the_row_says_what_the_money_buys() {
-        assert_eq!(repair_modules_row(100.0, 10_000, MODULE_REPAIR_RATE), "Restore all 100 damaged HP");
-        assert_eq!(repair_modules_row(610.0, 1_688, MODULE_REPAIR_RATE), "All 1688c buys 338 of 610 HP - vital systems first");
-        assert_eq!(repair_modules_row(0.0, 50, MODULE_REPAIR_RATE), "All modules at full health");
+        assert_eq!(repair_modules_row(100.0, 10_000, MODULE_REPAIR_RATE, 0), "Restore all 100 damaged HP");
+        assert_eq!(repair_modules_row(610.0, 1_688, MODULE_REPAIR_RATE, 0), "All 1688c buys 338 of 610 HP - vital systems first");
+        assert_eq!(repair_modules_row(0.0, 50, MODULE_REPAIR_RATE, 0), "All modules at full health");
+        assert!(repair_modules_row(0.0, 50, MODULE_REPAIR_RATE, 3).contains("3 parts shot off"));
     }
 
     #[test]

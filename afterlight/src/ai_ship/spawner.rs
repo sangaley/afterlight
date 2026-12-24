@@ -214,6 +214,37 @@ pub fn spawn_ai_ship(
     spawn_ai_ship_class(ship_type, class, position, commands, registry, asset_server)
 }
 
+/// A ship built tougher than its class: every block's health times this, once
+/// its blocks are there (`harden`). For the odd fight that has to last long
+/// enough to be one, without touching what the class is worth anywhere else.
+#[derive(Component)]
+pub struct Hardened(pub f32);
+
+pub fn harden(
+    mut commands: Commands,
+    mut ships: Query<(Entity, &Hardened, Option<&mut AiLoadout>), With<Children>>,
+    children: Query<&Children>,
+    mut hulls: Query<&mut HullSegment>,
+    mut modules: Query<&mut Module>,
+) {
+    for (ship, by, loadout) in &mut ships {
+        for block in children.iter_descendants(ship) {
+            if let Ok(mut hull) = hulls.get_mut(block) {
+                hull.health *= by.0;
+                hull.max_health *= by.0;
+            }
+            if let Ok(mut module) = modules.get_mut(block) {
+                module.health *= by.0;
+                module.max_health *= by.0;
+            }
+        }
+        if let Some(mut loadout) = loadout {
+            loadout.hull_max *= by.0;
+        }
+        commands.entity(ship).try_remove::<Hardened>();
+    }
+}
+
 /// Spawns one ship of a given class (None = the faction's original design).
 pub fn spawn_ai_ship_class(
     ship_type: AiShipType,
@@ -680,5 +711,25 @@ mod wound_tests {
         let skiff = design_blocks(AiShipType::Shepherd, crate::ai_ship::roster::intern("lamb"));
         let boss = design_blocks(AiShipType::Shepherd, crate::ai_ship::roster::intern("the_shepherd"));
         assert!(boss > skiff * 10, "a boss costs far more than an attendant ({boss} vs {skiff})");
+    }
+}
+
+#[cfg(test)]
+mod harden_tests {
+    use super::*;
+
+    /// Tougher all over, once, and still reading as whole.
+    #[test]
+    fn a_hardened_ship_is_tougher_once() {
+        let mut app = App::new();
+        app.add_systems(Update, harden);
+        let ship = app.world_mut().spawn((Hardened(3.0), AiLoadout { hull_max: 100.0, ..default() })).id();
+        let plate = app.world_mut().spawn((HullSegment { health: 100.0, max_health: 100.0, ..default() }, ChildOf(ship))).id();
+        for _ in 0..3 {
+            app.update();
+        }
+        let hull = app.world().get::<HullSegment>(plate).unwrap();
+        assert_eq!((hull.health, hull.max_health), (300.0, 300.0));
+        assert_eq!(app.world().get::<AiLoadout>(ship).unwrap().hull_max, 300.0);
     }
 }

@@ -280,6 +280,7 @@ pub fn cleanup_game_entities(
     oxygen_state.max_oxygen = 1000.0;
     hull_state.hull_integrity = 1.0;
     hull_state.max_radiation_shielding = 0.0;
+    hull_state.new_ship(&[]);
     fuel_state.current_fuel = fuel_state.max_fuel;
     noise_state.noise_level = 0.0;
 

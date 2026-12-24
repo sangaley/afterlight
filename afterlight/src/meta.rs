@@ -319,6 +319,7 @@ fn collect_save_data(
     galaxy_time: f64,
 ) -> SaveData {
     let ShipParts { position, paint, modules, hull_segments, crew } = ship_parts;
+    let lost_hull = hull_state.lost(&hull_segments.iter().map(|h| h.grid_position).collect());
 
     // Timestamp
     let timestamp = format!("Save {}", slot);
@@ -343,6 +344,7 @@ fn collect_save_data(
             modules,
         },
         hull_segments,
+        lost_hull,
         crew,
         inventory: inventory.clone(),
         currency: currency.clone(),
@@ -606,6 +608,7 @@ fn apply_pending_load(
     *discovered_locations = save.discovered_locations.clone();
     world_state.seed = save.world_seed;
     hull_state.hull_integrity = save.slot_info.hull_integrity;
+    hull_state.new_ship(&save.lost_hull);
     // None of these were saved. A load from the menu came back with a full
     // tank (cleanup refills it) and an in-game one kept whatever was in it;
     // either way the contracts and standing were the session's, not the save's.

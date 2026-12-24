@@ -527,9 +527,9 @@ pub fn run_salvage_detail(
                     if !announced_break_off {
                         announced_break_off = true;
                         notifications.write(ShowNotification {
-                            message: "Salvage detail breaking off - out of range.".into(),
+                            message: "The wreck has drifted out of reach - salvage detail coming home. Close in and press F to send them back.".into(),
                             notification_type: NotificationType::Warning,
-                            duration: 2.5,
+                            duration: 5.0,
                         });
                     }
                 }

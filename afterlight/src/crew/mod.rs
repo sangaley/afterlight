@@ -1107,7 +1107,8 @@ impl RepairScrapPool {
 fn crew_repair_system(
     time: Res<Time>,
     ship_query: Query<(Entity, &crate::building::ShipGrid), With<Ship>>,
-    crew_query: Query<(&CrewMember, &Transform, &ChildOf)>,
+    crew_query: Query<(&CrewMember, &Transform, &ChildOf, Option<&DamageControl>, Option<&walking::CrewDestination>)>,
+    mut air: ResMut<crate::ship::air::AirField>,
     repair_bays: Query<(&Module, &RepairSystem, &ChildOf), Without<DestroyedModule>>,
     mut hull_query: Query<&mut HullSegment>,
     mut module_query: Query<&mut Module, (Without<DestroyedModule>, Without<RepairSystem>)>,
@@ -1127,7 +1128,7 @@ fn crew_repair_system(
     // and its four neighbours. It also drops a dependency on GridOccupancy,
     // which only rebuilds at dock and is stale for the whole flight.
     let mut cell_power: bevy::platform::collections::HashMap<IVec2, f32> = bevy::platform::collections::HashMap::new();
-    for (crew, transform, parent) in crew_query.iter() {
+    for (crew, transform, parent, on_hole, post) in crew_query.iter() {
         if crew.health <= 0.0 || parent.parent() != player_ship {
             continue;
         }
@@ -1139,6 +1140,13 @@ fn crew_repair_system(
         let here = crate::building::local_to_grid(transform.translation.truncate());
         for reach in [IVec2::ZERO, IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y] {
             *cell_power.entry(here + reach).or_insert(0.0) += power;
+        }
+        // Sent to a hole and as near as the deck gets: machinery between them
+        // and it doesn't stop them working it.
+        if let (Some(DamageControl(hole)), Some(post)) = (on_hole, post) {
+            if here == post.0 && (*hole - here).abs().element_sum() > 1 {
+                *cell_power.entry(*hole).or_insert(0.0) += power;
+            }
         }
     }
 
@@ -1175,7 +1183,20 @@ fn crew_repair_system(
 
         {
             {
-                let Some(entity) = grid.get(tile) else { continue };
+                let block = grid.get(tile);
+                // A hole with no plate left in it: patched over, free, like
+                // sealing a cracked one. The plate itself is rebuilt later
+                // from scrap (ship::rebuild). With only cracked plates
+                // sealable, a hole shot clean through never closed.
+                if air.holes.contains_key(&tile) && !block.is_some_and(|b| hull_query.contains(b)) {
+                    let open = air.holes.get_mut(&tile).unwrap();
+                    *open -= total_power * 0.05 * dt;
+                    if *open <= 0.0 {
+                        air.holes.remove(&tile);
+                        any_repaired = true;
+                    }
+                }
+                let Some(entity) = block else { continue };
                 if let Ok(mut hull) = hull_query.get_mut(entity) {
                     // Breach sealing is free — damage control, not materials
                     if hull.is_depressurized && hull.depressurization_level > 0.0 {

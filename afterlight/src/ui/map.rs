@@ -316,6 +316,9 @@ struct Scene {
     /// Drawn whether or not you've charted the system: it's where you were
     /// told to go.
     story: Option<(Vec2, String)>,
+    /// The same inside the system you're in: the very place, for when the map
+    /// is close enough to show one.
+    marks_here: Vec<(Vec2, String)>,
     /// The course set: the galaxy position of each jump still to make.
     route: Vec<Vec2>,
 }
@@ -581,6 +584,8 @@ pub struct MapWorld<'w, 's> {
     objective: Res<'w, crate::narrative::direction::Goal>,
     /// The course set (narrative::course), drawn hop by hop.
     course: Res<'w, crate::narrative::course::Course>,
+    /// Where in this system the story wants you, and what else of its is here.
+    marks: Query<'w, 's, (&'static Transform, AnyOf<(&'static crate::narrative::summit::StoryTarget, &'static crate::narrative::summit::StoryBeacon)>), Without<Ship>>,
     /// The galaxy clock, for how long ago you heard (narrative::news).
     clock: Res<'w, crate::celestial::resources::GalaxyState>,
 }
@@ -778,6 +783,14 @@ fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTar
             .map(|s| s.galaxy_pos)
             .or(world.objective.0.place)
             .map(|at| (at, world.objective.0.tag.clone())),
+        marks_here: world
+            .marks
+            .iter()
+            .map(|(tf, (goal, beacon))| {
+                let words = goal.map(|g| goal_words(&g.0)).or(beacon.map(|b| b.0.to_uppercase())).unwrap_or_default();
+                (here.frame.to_galaxy(tf.translation.truncate()), words)
+            })
+            .collect(),
         route: world.course.hops.iter().filter_map(|h| crate::celestial::warp::target_galaxy_pos(&world.galaxy_map, *h)).collect(),
     }
 }
@@ -1683,6 +1696,18 @@ fn paint(p: &mut ChildSpawnerCommands, scene: &Scene, cam: MapCam, stage: Vec2, 
             paint.diamond(at, 18.0, 1.0, faded(STORY_MARK, 0.5 * fade));
             let words = goal_words(tag);
             paint.label(&words, at + Vec2::new(-Painter::label_width(&words, F::TINY) / 2.0, 22.0), F::TINY, faded(STORY_MARK, fade), &mut placed);
+        }
+    }
+
+    // Close in, the mark is on the place itself.
+    if open > 0.1 {
+        for (galaxy, words) in &scene.marks_here {
+            let at = cam.to_px(*galaxy, stage);
+            if paint.on_stage(at, 40.0) {
+                paint.diamond(at, 13.0, 2.0, faded(STORY_MARK, 0.95 * open));
+                paint.diamond(at, 18.0, 1.0, faded(STORY_MARK, 0.5 * open));
+                paint.label(words, at + Vec2::new(-Painter::label_width(words, F::TINY) / 2.0, 22.0), F::TINY, faded(STORY_MARK, open), &mut placed);
+            }
         }
     }
 
