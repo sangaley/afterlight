@@ -25,6 +25,7 @@ mod autoplay;
 mod storybot;
 mod demo;
 mod audio;
+mod music;
 mod debug;
 mod gamepad;
 mod tutorial;

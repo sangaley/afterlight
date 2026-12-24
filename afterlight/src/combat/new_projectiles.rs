@@ -692,6 +692,7 @@ pub fn fire_weapons_system(
             weapon_type: module.module_type,
             position: weapon_pos,
             from_player: true,
+            gauge_mm: assembly.map(|a| a.stats.gauge_mm),
         });
 
         // Loaded ammo drives damage type, per-round damage, and penetration.

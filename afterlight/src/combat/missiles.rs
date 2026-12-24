@@ -340,6 +340,7 @@ pub fn fire_missiles_system(
             weapon_type: module.module_type,
             position: weapon_pos,
             from_player: true,
+            gauge_mm: None,
         });
 
         let launch = MissileLaunch {

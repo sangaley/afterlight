@@ -24,3 +24,9 @@ machine_loop_1-3, ui/terminal_1-3, beep_1-2
 
 Note: Freesound files are the 128kbps HQ previews. If a sound becomes prominent
 in-game, download the original WAV from the linked page (requires free account).
+
+## Made for this game — no attribution needed
+tools/audio/build_sfx.py builds these: weapons/{gun_light,cannon,gun_big,railgun,coilgun,gatling,laser_beam,plasma,ion,emp,
+missile,missile_heavy,cluster}_*.ogg and impacts/{hull_hit,blast_small,blast_medium,blast_large}_*.ogg.
+The cannon and big gun layer "Sci fi cannon shot" (doudar41, CC0); the blasts layer rubberduck's explosion_1-2,
+"Deep Boom" (Za-Games) and "Aftermath" (BaDoink), all CC0. The rest is synthesized.

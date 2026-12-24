@@ -143,6 +143,7 @@ pub fn fire_laser_system(
             weapon_type: module.module_type,
             position: weapon_pos,
             from_player: true,
+            gauge_mm: None,
         });
 
         // Terrain blocks the beam: clamp range at the first asteroid/station/
@@ -582,6 +583,7 @@ pub fn fire_ion_system(
             weapon_type: module.module_type,
             position: weapon_pos,
             from_player: true,
+            gauge_mm: None,
         });
 
         let speed = 2500.0 * tuning.map(|t| t.velocity).unwrap_or(1.0); // x10 total from original — was crawling relative to its own range
@@ -835,6 +837,7 @@ pub fn fire_plasma_system(
             weapon_type: module.module_type,
             position: weapon_pos,
             from_player: true,
+            gauge_mm: None,
         });
 
         let speed = 2200.0 * tuning.map(|t| t.velocity).unwrap_or(1.0); // heavy superheated bolt, slower than kinetic rounds

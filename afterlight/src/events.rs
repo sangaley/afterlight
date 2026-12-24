@@ -44,6 +44,8 @@ pub struct WeaponFired {
     pub weapon_type: ModuleType,
     pub position: Vec2,
     pub from_player: bool,
+    /// A built gun's bore, which is what it sounds like. None for the rest.
+    pub gauge_mm: Option<f32>,
 }
 
 /// Fired when a hull segment is breached
