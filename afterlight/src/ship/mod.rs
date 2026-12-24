@@ -234,10 +234,11 @@ impl Plugin for ShipPlugin {
             // Rebuild ghosts show docked at a station only (build and repair).
             .add_systems(Update, rebuild::show_ghosts_while_docked)
 
-            // Heat network (7 systems, chained)
+            // Heat network (8 systems, chained)
             .add_systems(
                 Update,
                 (
+                    heat::forget_lost_ships.before(heat::sync_module_temperatures),
                     heat::sync_module_temperatures,
                     heat::generate_heat.after(heat::sync_module_temperatures),
                     heat::diffuse_heat.after(heat::generate_heat),

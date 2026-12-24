@@ -30,6 +30,23 @@ pub fn sync_module_temperatures(
     }
 }
 
+/// Forget the heat of ships that are gone. Nothing did: every ship that ever
+/// came on screen left its cells here for good, and all of them are copied
+/// and cooled every frame. Once a second is plenty.
+pub fn forget_lost_ships(
+    time: Res<Time>,
+    mut next: Local<f32>,
+    mut heat_state: ResMut<HeatNetworkState>,
+    here: Query<()>,
+) {
+    let now = time.elapsed_secs();
+    if now < *next {
+        return;
+    }
+    *next = now + 1.0;
+    heat_state.temperatures.retain(|(ship, _), _| here.contains(*ship));
+}
+
 /// Heat generation: reactors, engines (when active), weapons (on cooldown).
 pub fn generate_heat(
     time: Res<Time>,
@@ -327,6 +344,24 @@ mod heat_tests {
         assert_eq!(heat.temperatures[&(ship, IVec2::ZERO)], 100.0 - share - ambient);
         assert_eq!(heat.temperatures[&(ship, IVec2::X)], 100.0 - share - ambient, "the block beside it");
         assert_eq!(heat.temperatures[&(ship, IVec2::new(2, 0))], 100.0 - ambient, "out of its reach");
+    }
+
+    /// A ship that is gone takes its heat with it; one still here keeps its.
+    #[test]
+    fn a_lost_ships_heat_is_forgotten() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        world.init_resource::<HeatNetworkState>();
+        let (stays, goes) = (world.spawn(Ship).id(), world.spawn(AiShip).id());
+        for ship in [stays, goes] {
+            world.resource_mut::<HeatNetworkState>().temperatures.insert((ship, IVec2::ZERO), 40.0);
+        }
+        world.despawn(goes);
+        world.run_system_once(forget_lost_ships).unwrap();
+        let heat = world.resource::<HeatNetworkState>();
+        assert_eq!(heat.temperatures.len(), 1);
+        assert_eq!(heat.temperatures[&(stays, IVec2::ZERO)], 40.0);
     }
 
     #[test]

@@ -78,6 +78,38 @@ pub struct DeathRattle {
     pub remaining: u32,
 }
 
+/// Tie every wreck and broken-off section to the system it lies in, so it
+/// goes with the system when you leave (celestial::galaxy::unload_system).
+/// Untied, they stayed: systems share one set of coordinates, so the ships
+/// you wrecked in one lay at the same spot in the next, and their blocks
+/// were carried round the galaxy for the rest of the session.
+///
+/// A hulk under tow is tied to nothing: it comes through the jump with you,
+/// and belongs to wherever you let it go.
+#[allow(clippy::type_complexity)]
+pub fn tie_wrecks_to_their_system(
+    mut commands: Commands,
+    streaming: Res<crate::celestial::resources::SystemStreamingManager>,
+    tow: Option<Res<crate::ship::towing::Towing>>,
+    loose: Query<
+        Entity,
+        (
+            Or<(With<AiShipWreck>, With<crate::combat::severance::DetachedSection>)>,
+            Without<crate::celestial::components::StarSystemMember>,
+        ),
+    >,
+    tied: Query<(), (With<AiShipWreck>, With<crate::celestial::components::StarSystemMember>)>,
+) {
+    let towed = tow.and_then(|t| t.hulk);
+    if let Some(hulk) = towed.filter(|h| tied.contains(*h)) {
+        commands.entity(hulk).try_remove::<crate::celestial::components::StarSystemMember>();
+    }
+    let system_id = streaming.loaded_system.unwrap_or(crate::celestial::open_space::OPEN_SPACE);
+    for entity in loose.iter().filter(|e| Some(*e) != towed) {
+        commands.entity(entity).try_insert(crate::celestial::components::StarSystemMember { system_id });
+    }
+}
+
 /// Ticks death rattles: random block pops with debris, then the final boom.
 pub fn update_death_rattle(
     time: Res<Time>,
@@ -468,5 +500,59 @@ mod blast_tests {
         let far = readable_blast(62.0, 34.0, 38.0);
         // peaks 2.2 radii out: 34 px on screen at this zoom
         assert!((far * 2.2 / 38.0 - 34.0).abs() < 1e-3, "{far}");
+    }
+}
+
+#[cfg(test)]
+mod left_behind_tests {
+    use super::*;
+    use crate::celestial::components::StarSystemMember;
+    use crate::celestial::resources::{GalaxyMap, SystemStreamingManager};
+    use crate::combat::severance::DetachedSection;
+    use bevy::ecs::system::RunSystemOnce;
+
+    fn wreck() -> AiShipWreck {
+        AiShipWreck { cargo: None, ship_type: AiShipType::RecursiveKingdom, loot_remaining: 3, intact_frac: 0.5 }
+    }
+
+    fn section() -> DetachedSection {
+        DetachedSection { has_reactor: false, has_ammo: false, has_fuel: false, meltdown_timer: None, mass: 8.0, spin: 0.0, age: 0.0, ours: false }
+    }
+
+    fn leave(world: &mut World, from: u32, to: u32) {
+        world
+            .run_system_once(move |mut commands: Commands, members: Query<(Entity, &StarSystemMember)>, mut map: ResMut<GalaxyMap>| {
+                crate::celestial::galaxy::unload_system(&mut commands, &members, &mut map, from, 0.0);
+            })
+            .unwrap();
+        world.resource_mut::<SystemStreamingManager>().loaded_system = Some(to);
+        world.run_system_once(tie_wrecks_to_their_system).unwrap();
+    }
+
+    /// Wrecks and pieces stay in the system they were made in; the hulk on
+    /// your tractor beam comes with you, and stays where you let it go.
+    #[test]
+    fn wrecks_stay_behind_and_a_towed_hulk_comes_along() {
+        let mut world = World::new();
+        world.init_resource::<GalaxyMap>();
+        world.init_resource::<SystemStreamingManager>();
+        world.init_resource::<crate::ship::towing::Towing>();
+        world.resource_mut::<SystemStreamingManager>().loaded_system = Some(2);
+        let (left, piece, hulk) = (world.spawn(wreck()).id(), world.spawn(section()).id(), world.spawn(wreck()).id());
+        world.run_system_once(tie_wrecks_to_their_system).unwrap();
+        // Taken in tow after it was tied.
+        world.resource_mut::<crate::ship::towing::Towing>().hulk = Some(hulk);
+        world.run_system_once(tie_wrecks_to_their_system).unwrap();
+
+        leave(&mut world, 2, 3);
+        assert!(world.get_entity(left).is_err(), "the wreck followed you");
+        assert!(world.get_entity(piece).is_err(), "the piece followed you");
+        assert!(world.get_entity(hulk).is_ok(), "the hulk under tow was lost in the jump");
+
+        world.resource_mut::<crate::ship::towing::Towing>().hulk = None;
+        world.run_system_once(tie_wrecks_to_their_system).unwrap();
+        assert_eq!(world.get::<StarSystemMember>(hulk).unwrap().system_id, 3);
+        leave(&mut world, 3, 4);
+        assert!(world.get_entity(hulk).is_err());
     }
 }

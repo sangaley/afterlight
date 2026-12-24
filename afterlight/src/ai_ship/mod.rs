@@ -169,7 +169,13 @@ impl Plugin for AiShipPlugin {
                     noise::ai_ship_noise_trail_system,
                     noise::ai_ship_radar_contact_decay,
                     wreck::ai_ship_death_system,
-                    (wreck::update_death_rattle, wreck::paint_wrecks),
+                    (
+                        wreck::update_death_rattle,
+                        wreck::paint_wrecks,
+                        // Before a jump goes off, so nothing made this frame
+                        // is taken for the next system's.
+                        wreck::tie_wrecks_to_their_system.before(crate::celestial::warp::execute_warp_jump),
+                    ),
                     wreck::wreck_fire_consumes_loot,
                     scavenger::schedule_scavenger_waves.after(wreck::ai_ship_death_system),
                     scavenger::spawn_scavenger_waves,

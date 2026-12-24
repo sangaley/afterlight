@@ -1768,6 +1768,27 @@ pub fn sync_simulation_entities(
         .sum();
     let any_live = ai_ships.iter().any(|(_, _, _, state, ..)| !state.is_destroyed);
 
+    // Ships on screen that belong to a system you are no longer in. Every
+    // system shares one set of coordinates, so one that happened to be near
+    // where you came out stayed on screen in the wrong system.
+    let left_behind: std::collections::HashSet<u32> = here.map_or_else(Default::default, |here| {
+        sim.ships
+            .iter()
+            .filter(|s| s.spawned && s.id != 0 && s.system_id != here && Some(s.system_id) != ahead_in)
+            .map(|s| s.id)
+            .collect()
+    });
+    // A fleet stays on screen while any of it is within range.
+    let near_fleets: std::collections::HashSet<u32> = ai_ships
+        .iter()
+        .filter(|(_, tf, _, state, _, _, sim_id, _)| {
+            !state.is_destroyed
+                && near(tf.translation.truncate()) <= despawn_distance()
+                && !sim_id.is_some_and(|id| left_behind.contains(&id.0))
+        })
+        .filter_map(|(.., (_, _, _, member))| member.map(|m| m.fleet))
+        .collect();
+
     // A fleet is one candidate; a ship that flies alone is its own.
     struct Group {
         fleet: u32,
@@ -1775,8 +1796,18 @@ pub fn sync_simulation_entities(
         dist: f32,
         cost: usize,
     }
-    let live_fleets: std::collections::HashSet<u32> =
-        sim.ships.iter().filter(|s| s.spawned && s.fleet != 0).map(|s| s.fleet).collect();
+    // Partly on screen, and staying: the ones whose other ships are brought
+    // in wherever they are. Not one that is leaving. When you jumped away
+    // from a fleet half on screen, the half that was here called in the other
+    // and left, in the same frame; next frame the other half did the same,
+    // and so on for good: a ship built and torn down every frame, in every
+    // system you went to (1,900 blocks of it for 11 minutes, 2026-12-24).
+    let live_fleets: std::collections::HashSet<u32> = sim
+        .ships
+        .iter()
+        .filter(|s| s.spawned && s.fleet != 0 && near_fleets.contains(&s.fleet))
+        .map(|s| s.fleet)
+        .collect();
     let mut groups: Vec<Group> = Vec::new();
     let mut fleet_group: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for (i, s) in sim.ships.iter().enumerate() {
@@ -1824,6 +1855,10 @@ pub fn sync_simulation_entities(
     let mut spawned_any = any_live;
     let mut this_frame = 0usize;
     'groups: for group in groups {
+        // Being sent back this very frame: not the moment to bring in more.
+        if evicted.contains(&Unit::Fleet(group.fleet)) {
+            continue;
+        }
         // Nearest first; one that doesn't fit waits rather than letting a
         // farther, smaller one jump the queue. The first always fits, or a
         // fleet bigger than the budget could never appear.
@@ -1905,14 +1940,6 @@ pub fn sync_simulation_entities(
         }
     }
 
-    // A fleet stays on screen while any of it is within range.
-    let near_fleets: std::collections::HashSet<u32> = ai_ships
-        .iter()
-        .filter(|(_, tf, _, state, ..)| {
-            !state.is_destroyed && near(tf.translation.truncate()) <= despawn_distance()
-        })
-        .filter_map(|(.., (_, _, _, member))| member.map(|m| m.fleet))
-        .collect();
     // Where each fleet's members were when they left, to set it down there.
     let mut regroup: std::collections::HashMap<u32, Vec<Vec2>> = std::collections::HashMap::new();
 
@@ -1951,7 +1978,8 @@ pub fn sync_simulation_entities(
         let pos = transform.translation.truncate();
         // Sent back to make room for a nearer fleet, or gone out of range.
         let made_room = evicted.contains(&member.map_or(Unit::Ship(entity), |m| Unit::Fleet(m.fleet)))
-            || member.is_some_and(|m| folding.contains(&m.fleet));
+            || member.is_some_and(|m| folding.contains(&m.fleet))
+            || sim_id.is_some_and(|id| left_behind.contains(&id.0));
         let berthing = sim_id.is_some_and(|id| stowing.contains(&id.0));
         if !made_room && !berthing && near(pos) <= despawn_distance() {
             continue;
@@ -2885,6 +2913,65 @@ mod wreck_bookkeeping_tests {
             app.update();
         }
         assert_eq!(live(&mut app), 2, "the ship where you are about to come out was not brought in");
+    }
+
+    /// You jump away with a fleet half on screen: it goes, and stays gone.
+    /// The half here called in the other as it left, every frame, for good.
+    #[test]
+    fn a_fleet_half_on_screen_when_you_jump_away_stays_gone() {
+        let mut app = app();
+        app.init_asset::<Image>();
+        app.world_mut().resource_mut::<crate::celestial::resources::SystemStreamingManager>().loaded_system = Some(0);
+        let lancer = crate::ai_ship::roster::intern("lancer");
+        {
+            let mut sim = app.world_mut().resource_mut::<WorldSimulation>();
+            let fleet = super::super::fleet::SimFleet::new(
+                super::super::fleet::FleetKind::Patrol, AiShipType::TerranHegemony, 0,
+                Vec2::new(8_000.0, 0.0), Vec2::ZERO, 50_000.0, 80.0,
+            );
+            let members = super::super::fleet::crew(&fleet, &super::super::fleet::hulls_of(AiShipType::TerranHegemony, &[lancer, lancer]));
+            sim.add_fleet(fleet, members);
+        }
+        for _ in 0..5 {
+            app.update();
+        }
+        let mut ships = app.world_mut().query_filtered::<(Entity, &SimShipId), With<AiShip>>();
+        let live: Vec<(Entity, u32)> = ships.iter(app.world()).map(|(e, id)| (e, id.0)).collect();
+        assert_eq!(live.len(), 2);
+        // Only one of the two is on screen as the jump goes off.
+        app.world_mut().despawn(live[1].0);
+        app.world_mut().resource_mut::<WorldSimulation>().ships.iter_mut().find(|s| s.id == live[1].1).unwrap().spawned = false;
+        app.world_mut().resource_mut::<crate::celestial::resources::SystemStreamingManager>().loaded_system = Some(1);
+        let player = app.world_mut().query_filtered::<Entity, With<Ship>>().single(app.world()).unwrap();
+        app.world_mut().entity_mut(player).insert(Transform::from_xyz(400_000.0, 0.0, 0.0));
+        app.update();
+        for frame in 0..10 {
+            app.update();
+            assert_eq!(ships.iter(app.world()).count(), 0, "frame {frame}: a ship of the fleet left behind is back");
+        }
+    }
+
+    /// Systems share coordinates: a live ship of the one you left goes, even
+    /// when you come out right beside where it was.
+    #[test]
+    fn a_ship_does_not_follow_you_into_the_next_system() {
+        let mut app = app();
+        app.init_asset::<Image>();
+        app.world_mut().resource_mut::<crate::celestial::resources::SystemStreamingManager>().loaded_system = Some(0);
+        let at = Vec2::new(6_000.0, 0.0);
+        app.world_mut().resource_mut::<WorldSimulation>().add(SimulatedShip::patrolling(0, AiShipType::RecursiveKingdom, at, at, 500.0, 0.0));
+        for _ in 0..3 {
+            app.update();
+        }
+        let live = |app: &mut App| app.world_mut().query::<&AiShipType>().iter(app.world()).count();
+        assert_eq!(live(&mut app), 1);
+        app.world_mut().resource_mut::<crate::celestial::resources::SystemStreamingManager>().loaded_system = Some(1);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(live(&mut app), 0, "it came along");
+        let sim = app.world().resource::<WorldSimulation>();
+        assert_eq!((sim.ships.len(), sim.ships[0].system_id, sim.ships[0].spawned), (1, 0, false), "its record stays where it was");
     }
 
     #[test]

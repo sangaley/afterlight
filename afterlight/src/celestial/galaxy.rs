@@ -636,7 +636,9 @@ pub fn unload_system(
 ) {
     for (entity, member) in member_query.iter() {
         if member.system_id == system_id {
-            commands.entity(entity).despawn();
+            // try_: wrecks and broken-off pieces are members too, and may
+            // have been cleared away this same frame.
+            commands.entity(entity).try_despawn();
         }
     }
     if let Some(def) = galaxy_map.systems.iter_mut().find(|s| s.id == system_id) {

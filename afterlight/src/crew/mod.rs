@@ -1575,12 +1575,25 @@ fn engineering_station_boost(
 /// and fixes them. This handles crew hired at docking stations.
 fn reconcile_hired_crew(
     mut commands: Commands,
-    // EVA crew are deliberately un-parented — don't "fix" them mid-flight
-    crew_query: Query<(Entity, Option<&ChildOf>), (With<CrewMember>, Without<EvaSalvaging>)>,
+    // EVA crew are deliberately un-parented — don't "fix" them mid-flight.
+    // Yours only: other ships' crews are CrewMembers too, and every one that
+    // ever came on screen was signed on here and never struck off. The list
+    // is searched once per crew member per frame, so it dragged a long
+    // session down to 6 fps.
+    crew_query: Query<
+        (Entity, Option<&ChildOf>),
+        (With<CrewMember>, Without<EvaSalvaging>, Without<crate::ai_ship::components::OwnedByAiShip>),
+    >,
+    everyone: Query<(), With<CrewMember>>,
     ship_query: Query<Entity, With<Ship>>,
     mut roster: ResMut<CrewRoster>,
 ) {
     let Ok(ship) = ship_query.single() else { return };
+
+    // Whoever is gone without a death (a load, a refit) comes off the list.
+    if roster.members.iter().any(|&e| !everyone.contains(e)) {
+        roster.members.retain(|&e| everyone.contains(e));
+    }
 
     for (crew_entity, parent) in crew_query.iter() {
         // Add to roster if missing
@@ -1592,6 +1605,45 @@ fn reconcile_hired_crew(
         if parent.is_none() {
             commands.entity(crew_entity).insert(ChildOf(ship));
         }
+    }
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use super::*;
+    use crate::ai_ship::components::OwnedByAiShip;
+
+    /// The roster is your crew, and only the ones still there.
+    #[test]
+    fn other_ships_crews_never_join_the_roster() {
+        let hand = || CrewMember {
+            name: "Orlo".into(),
+            health: 100.0,
+            max_health: 100.0,
+            oxygen: 100.0,
+            morale: 100.0,
+            state: CrewState::Idle,
+        };
+        let mut app = App::new();
+        app.init_resource::<CrewRoster>();
+        app.add_systems(Update, reconcile_hired_crew);
+        app.world_mut().spawn(Ship);
+        let mine = app.world_mut().spawn(hand()).id();
+        let hired = app.world_mut().spawn(hand()).id();
+        for _ in 0..5 {
+            let root = app.world_mut().spawn_empty().id();
+            let theirs = app.world_mut().spawn((hand(), OwnedByAiShip { root })).id();
+            app.update();
+            app.world_mut().despawn(theirs);
+        }
+        let mut on_it = app.world().resource::<CrewRoster>().members.clone();
+        on_it.sort();
+        let mut want = vec![mine, hired];
+        want.sort();
+        assert_eq!(on_it, want);
+        app.world_mut().despawn(hired);
+        app.update();
+        assert_eq!(app.world().resource::<CrewRoster>().members, vec![mine]);
     }
 }
 

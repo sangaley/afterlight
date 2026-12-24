@@ -556,7 +556,7 @@ fn fleet_words(fleet: &SimFleet) -> (String, String) {
 /// parameters a system can take.
 #[derive(bevy::ecs::system::SystemParam)]
 pub struct MapWorld<'w, 's> {
-    ai_ships: Query<'w, 's, (&'static Transform, &'static AiShipType, Has<CivilianHull>, Option<&'static FleetMember>), With<AiShip>>,
+    ai_ships: Query<'w, 's, (&'static Transform, &'static AiShipType, Has<CivilianHull>, Option<&'static FleetMember>), (With<AiShip>, Without<crate::ai_ship::components::AiShipWreck>)>,
     bounty_ships: Query<'w, 's, (&'static Transform, &'static BountyTarget), With<AiShip>>,
     planets: Query<'w, 's, (&'static Transform, &'static crate::celestial::components::CelestialBody), With<crate::celestial::components::Planet>>,
     player: Query<'w, 's, &'static Transform, With<Ship>>,
