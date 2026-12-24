@@ -274,6 +274,12 @@ fn engine_plume(engine: ModuleType) -> Vec2 {
 }
 
 /// Tracers, missile motors and engines, laid for this frame.
+/// How much longer and wider each plume burns beside `engines` others: a bank
+/// is one flame the size of its ship, not a comb of small ones.
+fn bank_burn(engines: f32) -> (f32, f32) {
+    (engines.max(1.0).sqrt().min(4.0), (1.0 + 0.1 * (engines - 1.0)).clamp(1.0, 1.9))
+}
+
 fn light_what_burns(
     mut light: ResMut<FireLight>,
     rounds: Query<(&Projectile, &Velocity, &Transform, &Sprite)>,
@@ -321,6 +327,12 @@ fn light_what_burns(
         light.now.push(Flare::new(Shape::Glow, nozzle, Vec2::splat(110.0), c * 0.5 * k, 1.0));
     }
     let you = yours.single().ok();
+    let mut bank: std::collections::HashMap<Entity, f32> = default();
+    for (_, _, module, _, parent) in &engines {
+        if module.is_active {
+            *bank.entry(parent.parent()).or_default() += 1.0;
+        }
+    }
     for (entity, _, module, place, parent) in &engines {
         if !module.is_active {
             continue;
@@ -339,13 +351,14 @@ fn light_what_burns(
         }
         let back = -Vec2::from_angle(rotation) * throttle.signum();
         let k = flicker(entity, 0.16);
-        let size = engine_plume(module.module_type) * Vec2::new((0.25 + 0.75 * push) * k, 0.7 + 0.3 * push);
+        let (longer, wider) = bank_burn(bank.get(&parent.parent()).copied().unwrap_or(1.0));
+        let size = engine_plume(module.module_type) * Vec2::new((0.25 + 0.75 * push) * k * longer, (0.7 + 0.3 * push) * wider);
         let c = Vec3::new(0.16, 0.42, 1.0);
         let at = place.translation().truncate() + back * module.size.max_element() as f32 * crate::building::GRID_SIZE * 0.4;
         let mut plume = Flare::new(Shape::Plume, at, size, c * (0.7 + 0.7 * push), 1.0).turned(back.to_angle());
         plume.seed = (entity.index_u32() % 97) as f32 / 97.0;
         light.now.push(plume);
-        light.now.push(Flare::new(Shape::Glow, at + back * size.x * 0.12, Vec2::splat(size.y * 4.0), c * 0.32 * push * k, 1.0));
+        light.now.push(Flare::new(Shape::Glow, at + back * size.x * 0.12, Vec2::splat(size.y * 3.4), c * 0.22 * push * k, 1.0));
     }
 }
 
@@ -542,6 +555,14 @@ mod tests {
         let wide = |r| explosion(Vec2::ZERO, r, Color::WHITE).iter().map(|f| f.size.x).fold(0.0, f32::max);
         assert!(end(200.0) > end(20.0) && wide(200.0) > wide(20.0));
         assert!(explosion(Vec2::ZERO, 5000.0, Color::WHITE).len() < 90, "one blast can't fill the layer");
+    }
+
+    #[test]
+    fn a_bank_of_engines_burns_as_one() {
+        assert_eq!(bank_burn(1.0), (1.0, 1.0));
+        let (longer, wider) = bank_burn(10.0);
+        assert!(longer > 3.0 && wider > 1.5);
+        assert!(bank_burn(500.0).0 <= 4.0);
     }
 
     #[test]
