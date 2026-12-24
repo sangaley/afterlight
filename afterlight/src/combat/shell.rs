@@ -138,6 +138,18 @@ impl Payload {
     }
 }
 
+/// The kinds of shell that sound different going off (audio.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Load {
+    Ap,
+    He,
+    /// Flak too: it's frag with a fuse.
+    Frag,
+    Heat,
+    Emp,
+    Fire,
+}
+
 /// One shell design: the strip, back to front.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ShellDesign {
@@ -241,6 +253,18 @@ impl ShellDesign {
             ShellHead::Ap | ShellHead::Heat => {}
         }
         p
+    }
+
+    /// What kind of shell it is to the ear.
+    pub fn load(&self) -> Load {
+        match (self.head, self.dominant_payload()) {
+            (ShellHead::Heat, _) => Load::Heat,
+            (_, Some(ShellBody::He)) => Load::He,
+            (_, Some(ShellBody::Frag)) => Load::Frag,
+            (_, Some(ShellBody::Emp)) => Load::Emp,
+            (_, Some(ShellBody::Incendiary)) => Load::Fire,
+            _ => Load::Ap,
+        }
     }
 
     /// The payload that decides what the hit does: the most units, ties to

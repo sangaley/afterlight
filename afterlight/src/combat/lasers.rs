@@ -551,40 +551,12 @@ pub fn fire_lasers(
     }
 }
 
-/// A beam on screen: a glow under a hot core, fading out.
-#[derive(Component)]
-pub struct LaserBeamFx {
-    pub life: f32,
-    pub max: f32,
-}
-
 fn draw_beam(commands: &mut Commands, from: Vec2, to: Vec2, colour: Color, pulse: bool, power: f32, zoom: f32) {
-    let mid = (from + to) / 2.0;
-    let len = from.distance(to);
-    let angle = (to - from).to_angle();
-    let life = if pulse { 0.12 } else { 0.05 };
-    let core = colour.mix(&Color::WHITE, 0.55);
-    let (core_width, glow_width) = beam_widths(power, zoom);
-    for (width, c, z) in [(glow_width, colour.with_alpha(0.22), 0.6), (core_width, core, 0.61)] {
-        commands.spawn((
-            Sprite { color: c, custom_size: Some(Vec2::new(len, width)), ..default() },
-            Transform { translation: mid.extend(z), rotation: Quat::from_rotation_z(angle), ..default() },
-            LaserBeamFx { life, max: life },
-        ));
-    }
+    let life = if pulse { 0.14 } else { 0.05 };
+    let (core, glow) = beam_widths(power, zoom);
+    commands.queue(crate::vfx::fire_light::Flares(crate::vfx::fire_light::beam(from, to, core * 2.0 + glow, colour, life)));
 }
 
-pub fn fade_laser_beams(time: Res<Time>, mut commands: Commands, mut beams: Query<(Entity, &mut LaserBeamFx, &mut Sprite)>) {
-    for (e, mut b, mut sprite) in beams.iter_mut() {
-        b.life -= time.delta_secs();
-        if b.life <= 0.0 {
-            commands.entity(e).try_despawn();
-        } else {
-            let a = sprite.color.alpha();
-            sprite.color.set_alpha(a * (b.life / b.max).clamp(0.0, 1.0).sqrt().max(0.2));
-        }
-    }
-}
 
 /// Walk each shot's beam and burn what it meets.
 #[allow(clippy::type_complexity)]

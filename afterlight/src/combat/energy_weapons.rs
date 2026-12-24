@@ -23,9 +23,6 @@ pub struct LaserBeam {
     pub heat_per_second: f32,
 }
 
-/// Visual line for the laser beam
-#[derive(Component)]
-pub struct LaserBeamVisual;
 
 /// System: fire laser weapons — continuous beam while fire group held
 pub fn fire_laser_system(
@@ -67,7 +64,6 @@ pub fn fire_laser_system(
             crate::ship::collision::TerrainFilter,
         >,
     ),
-    existing_beams: Query<Entity, With<LaserBeamVisual>>,
     // Per-weapon "which block am I currently cutting into" — without this,
     // the beam picked the nearest block to its aim point fresh every frame,
     // so the smallest aim drift (or the target ship just moving) scattered
@@ -78,10 +74,6 @@ pub fn fire_laser_system(
     let (selection, aim_lock) = targeting;
     let dt = time.delta_secs();
 
-    // Despawn old beam visuals
-    for entity in existing_beams.iter() {
-        commands.entity(entity).try_despawn();
-    }
 
     let Ok((player_ship, _ship_transform, ship_physics)) = ship_query.single() else { return };
     let ship_forward = Vec2::new(ship_physics.rotation.cos(), ship_physics.rotation.sin());
@@ -144,6 +136,7 @@ pub fn fire_laser_system(
             position: weapon_pos,
             from_player: true,
             gauge_mm: None,
+            load: None,
         });
 
         // Terrain blocks the beam: clamp range at the first asteroid/station/
@@ -387,37 +380,9 @@ pub fn fire_laser_system(
         // 70%-of-range guess (see hit_pos doc comment above).
         let actual_end = hit_pos.unwrap_or(beam_end);
 
-        let midpoint = (weapon_pos + actual_end) / 2.0;
-        let length = weapon_pos.distance(actual_end);
-        let angle = beam_dir.y.atan2(beam_dir.x);
-
-        // Core beam (bright)
-        commands.spawn((
-            (Sprite {
-                    color: Color::srgba(0.3, 0.9, 0.4, 0.8),
-                    custom_size: Some(Vec2::new(length, 3.0 * super::fx_scale())),
-                    ..default()
-                }, Transform {
-                    translation: Vec3::new(midpoint.x, midpoint.y, 0.6),
-                    rotation: Quat::from_rotation_z(angle),
-                    ..default()
-                }),
-            LaserBeamVisual,
-        ));
-
-        // Glow around beam
-        commands.spawn((
-            (Sprite {
-                    color: Color::srgba(0.2, 0.7, 0.3, 0.2),
-                    custom_size: Some(Vec2::new(length, 10.0 * super::fx_scale())),
-                    ..default()
-                }, Transform {
-                    translation: Vec3::new(midpoint.x, midpoint.y, 0.55),
-                    rotation: Quat::from_rotation_z(angle),
-                    ..default()
-                }),
-            LaserBeamVisual,
-        ));
+        commands.queue(crate::vfx::fire_light::Flares(crate::vfx::fire_light::beam(
+            weapon_pos, actual_end, 16.0 * super::fx_scale(), Color::srgb(0.3, 0.9, 0.4), 0.05,
+        )));
 
         // Impact flash if hitting something
         if hit_count > 0 {
@@ -584,6 +549,7 @@ pub fn fire_ion_system(
             position: weapon_pos,
             from_player: true,
             gauge_mm: None,
+            load: None,
         });
 
         let speed = 2500.0 * tuning.map(|t| t.velocity).unwrap_or(1.0); // x10 total from original — was crawling relative to its own range
@@ -838,6 +804,7 @@ pub fn fire_plasma_system(
             position: weapon_pos,
             from_player: true,
             gauge_mm: None,
+            load: None,
         });
 
         let speed = 2200.0 * tuning.map(|t| t.velocity).unwrap_or(1.0); // heavy superheated bolt, slower than kinetic rounds

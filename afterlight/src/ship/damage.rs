@@ -243,16 +243,7 @@ pub fn process_ship_damage(
 
         // Spawn hit spark at damage position
         if let Some(pos) = event.position {
-            commands.spawn((
-                (Sprite {
-                        color: Color::srgba(1.0, 0.4, 0.1, 0.9),
-                        custom_size: Some(Vec2::splat(24.0)),
-                        ..default()
-                    }, Transform::from_xyz(pos.x, pos.y, 0.7)),
-                HitEffect {
-                    timer: Timer::from_seconds(0.3, TimerMode::Once),
-                },
-            ));
+            crate::combat::spawn_hit_effect(&mut commands, pos, Color::srgb(1.0, 0.4, 0.1), 24.0);
         }
     }
 }

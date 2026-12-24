@@ -46,6 +46,8 @@ pub struct WeaponFired {
     pub from_player: bool,
     /// A built gun's bore, which is what it sounds like. None for the rest.
     pub gauge_mm: Option<f32>,
+    /// And the kind of shell it threw.
+    pub load: Option<crate::combat::shell::Load>,
 }
 
 /// Fired when a hull segment is breached

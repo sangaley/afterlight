@@ -4,8 +4,6 @@ use crate::resources::*;
 use crate::events::*;
 use crate::states::{GameState, CombatSet, SpatialSet};
 
-// Re-use the public HitEffect from ship::damage
-use crate::ship::damage::HitEffect;
 
 mod weapons;
 pub(crate) mod projectiles;
@@ -85,27 +83,30 @@ pub(crate) const CREATURE_RADIUS: f32 = 24.0;
 /// Ship collision radius (for enemy projectiles)
 pub(crate) const SUBMARINE_RADIUS: f32 = 60.0;
 
-/// Spawn a visual hit-flash sprite at the given position.
+/// A flash of light where something landed.
 pub(crate) fn spawn_hit_effect(commands: &mut Commands, position: Vec2, color: Color, size: f32) {
-    commands.spawn((
-        (Sprite {
-                color,
-                custom_size: Some(Vec2::splat(size)),
-                ..default()
-            }, Transform::from_xyz(position.x, position.y, 0.6)),
-        HitEffect {
-            timer: Timer::from_seconds(0.2, TimerMode::Once),
-        },
-    ));
+    commands.queue(crate::vfx::fire_light::Flares(crate::vfx::fire_light::blip(position, size, color)));
 }
 
-/// A gun firing: a short directional flash at the muzzle.
-///
-/// `spawn_hit_effect` was standing in for this, which meant every weapon in
-/// the game -- railgun, gatling, laser -- flashed the same axis-aligned
-/// square. A flash points where the barrel does, so this rotates to `dir`,
-/// and it is wider than it is tall so the shape reads as coming *out* of
-/// something.
+/// A gun's flash width: from its bore if it was built, else the module's.
+pub(crate) fn flash_size(gauge_mm: Option<f32>) -> f32 {
+    gauge_mm.map_or(22.0, |mm| 12.0 + mm * 0.13)
+}
+
+/// What colour a built gun's flash burns, by its shell.
+pub(crate) fn flash_colour(load: Option<shell::Load>) -> Color {
+    use shell::Load;
+    match load {
+        Some(Load::Emp) => Color::srgb(0.35, 0.65, 1.0),
+        Some(Load::Fire) => Color::srgb(1.0, 0.42, 0.08),
+        Some(Load::Heat) => Color::srgb(1.0, 0.5, 0.45),
+        Some(Load::Ap) => Color::srgb(1.0, 0.86, 0.6),
+        _ => Color::srgb(1.0, 0.68, 0.28),
+    }
+}
+
+/// A gun firing: a flash out of the barrel that lights the plate round it,
+/// and from a gun of any size a little smoke after.
 pub(crate) fn spawn_muzzle_flash(
     commands: &mut Commands,
     fx: &crate::vfx::effect_textures::EffectTextures,
@@ -118,46 +119,35 @@ pub(crate) fn spawn_muzzle_flash(
     if dir == Vec2::ZERO {
         return;
     }
-    commands.spawn((
-        Sprite {
-            image: fx.muzzle.clone(),
-            color,
-            custom_size: Some(Vec2::new(size * 1.6, size)),
-            ..default()
-        },
-        Transform {
-            translation: position.extend(0.6),
-            rotation: Quat::from_rotation_z(dir.y.atan2(dir.x)),
-            ..default()
-        },
-        HitEffect {
-            // Shorter than the generic 0.2s hit flash: a muzzle flash is the
-            // shortest-lived thing in a fight and a lingering one reads as the
-            // gun still firing.
-            timer: Timer::from_seconds(0.09, TimerMode::Once),
-        },
-    ));
+    commands.queue(crate::vfx::fire_light::Flares(crate::vfx::fire_light::muzzle(position, dir, size, color)));
+    if size < 19.0 {
+        return;
+    }
+    for i in 0..if size > 30.0 { 3 } else { 1 } {
+        let way = Vec2::from_angle((rand::random::<f32>() - 0.5) * 0.7).rotate(dir);
+        commands.spawn((
+            Sprite {
+                image: fx.puff(),
+                color: Color::srgba(0.34, 0.32, 0.31, 0.3),
+                custom_size: Some(Vec2::splat(size * (0.8 + rand::random::<f32>() * 0.7))),
+                ..default()
+            },
+            Transform::from_translation((position + dir * size * 0.4 * i as f32).extend(0.6)),
+            crate::vfx::particles::Particle::wisp(way * size * 3.0, 0.5 + rand::random::<f32>() * 0.5, 0.3, false),
+        ));
+    }
 }
 
-/// Where blasts draw: over the ship's far picture (vfx::far_art), which would
-/// otherwise hide every explosion on a hull once the camera is well back.
-const BLAST_Z: f32 = 1.6;
-
-/// A warhead going off: expanding fireball, shock ring, radial spray, smoke.
+/// A warhead going off (vfx::fire_light::explosion), and its smoke.
 ///
-/// `spawn_hit_effect` is a static square sized to the blast radius, which
-/// makes a 50-unit warhead and a 10-unit bullet strike look like the same
-/// event at different zoom levels. `radius` here is the DAMAGE radius; the
-/// visuals deliberately overshoot it, because an explosion whose fireball
-/// stops exactly at its kill radius reads as smaller than it is.
+/// `radius` is the DAMAGE radius; the visuals deliberately overshoot it,
+/// because an explosion whose fireball stops exactly at its kill radius reads
+/// as smaller than it is.
 ///
-/// `color` says what KIND of detonation this is, and every layer derives from
-/// it. The core still goes near-white — anything energetic enough to matter is
-/// white-hot at its centre whatever set it off — but it cools toward `color`,
-/// so an EMP burst cools to blue and a warhead to orange. Without that a
-/// capacitor discharge and a magazine cook-off are the same orange ball, which
-/// is exactly the "colour = information, not decoration" rule the art brief is
-/// built on.
+/// `color` says what KIND of detonation this is. The core still goes
+/// near-white -- anything energetic enough to matter is white-hot at its
+/// centre -- but it cools toward `color`, so an EMP burst cools to blue and a
+/// warhead to orange.
 pub(crate) fn spawn_explosion(
     commands: &mut Commands,
     fx: &crate::vfx::effect_textures::EffectTextures,
@@ -165,72 +155,12 @@ pub(crate) fn spawn_explosion(
     radius: f32,
     color: Color,
 ) {
-    use crate::vfx::particles::{Blast, Particle};
+    use crate::vfx::particles::Particle;
 
-    let c = color.to_srgba();
-    // Toward white by `t`, for the hot end of a layer.
-    let hot_of = |t: f32, a: f32| {
-        Color::srgba(
-            c.red + (1.0 - c.red) * t,
-            c.green + (1.0 - c.green) * t,
-            c.blue + (1.0 - c.blue) * t,
-            a,
-        )
-    };
-    // Darkened toward the caller's own hue, for the cool end.
-    let cool_of = |k: f32, a: f32| Color::srgba(c.red * k, c.green * k, c.blue * k, a);
-
-    // Unit-sized sprites scaled by Blast, so growth is one number.
-    let core = |commands: &mut Commands, img: Option<Handle<Image>>, from: f32, to: f32, dur: f32, z: f32, hot: Color, cool: Color| {
-        commands.spawn((
-            Sprite {
-                image: img.unwrap_or_default(),
-                color: hot,
-                custom_size: Some(Vec2::ONE),
-                ..default()
-            },
-            Transform::from_xyz(position.x, position.y, z),
-            Blast { elapsed: 0.0, duration: dur, from, to, hot, cool },
-        ));
-    };
-
-    // Fireball: near-white core cooling to the event's own colour.
-    core(commands, Some(fx.fireball.clone()), radius * 0.5, radius * 2.2, 0.42, BLAST_Z + 0.02,
-         hot_of(0.82, 1.0), cool_of(0.55, 0.7));
-    // Shock ring: an actual annulus, so it reads as a front travelling
-    // outward rather than as a second fireball behind the first.
-    core(commands, Some(fx.ring.clone()), radius * 0.8, radius * 3.4, 0.30, BLAST_Z + 0.01,
-         hot_of(0.45, 0.55), cool_of(0.5, 0.0));
-
-    // Radial spray. Unlike an impact fan this is symmetric: a detonation has
-    // no incoming direction to report.
-    for i in 0..22 {
-        let angle = (i as f32 / 22.0) * std::f32::consts::TAU
-            + rand::random::<f32>() * 0.28;
-        let heading = Vec2::from_angle(angle);
-        let speed = radius * (4.0 + rand::random::<f32>() * 6.0);
-        let life = 0.25 + rand::random::<f32>() * 0.35;
-        let hot = i % 3 == 0;
-        commands.spawn((
-            Sprite {
-                image: fx.spark.clone(),
-                color: if hot { hot_of(0.9, 1.0) } else { hot_of(0.25, 1.0) },
-                // Longer than the solid quad: the texture's tail is mostly
-                // low alpha, so its visible length is well under its footprint.
-                custom_size: Some(Vec2::new(if hot { 16.0 } else { 11.0 }, 3.6)),
-                ..default()
-            },
-            Transform {
-                translation: position.extend(BLAST_Z + 0.03),
-                rotation: Quat::from_rotation_z(angle),
-                ..default()
-            },
-            Particle::new(heading * speed, life),
-        ));
-    }
+    commands.queue(crate::vfx::fire_light::Flares(crate::vfx::fire_light::explosion(position, radius, color)));
 
     // Smoke: slow, dark, long-lived, so the site still reads a second later.
-    for _ in 0..10 {
+    for _ in 0..7 {
         let angle = rand::random::<f32>() * std::f32::consts::TAU;
         let heading = Vec2::from_angle(angle);
         let life = 0.9 + rand::random::<f32>() * 0.8;
@@ -265,7 +195,7 @@ pub(crate) fn spawn_explosion(
 /// streak, a near-square one that barely turned throws a short hot burst.
 pub(crate) fn spawn_impact_sparks(
     commands: &mut Commands,
-    fx: &crate::vfx::effect_textures::EffectTextures,
+    _fx: &crate::vfx::effect_textures::EffectTextures,
     position: Vec2,
     dir: Vec2,
     energy: f32,
@@ -275,37 +205,7 @@ pub(crate) fn spawn_impact_sparks(
     if dir == Vec2::ZERO {
         return;
     }
-    let energy = energy.clamp(0.0, 1.0);
-    for i in 0..count {
-        // Grazing hits stay tight to the new heading; blunt ones scatter.
-        let spread = (rand::random::<f32>() - 0.5) * (1.4 - energy * 0.9);
-        let heading = Vec2::from_angle(spread).rotate(dir);
-        let speed = 180.0 + rand::random::<f32>() * (260.0 + energy * 420.0);
-        let life = 0.14 + rand::random::<f32>() * 0.26;
-        // A few white-hot ones among the orange so the spray has depth
-        // instead of reading as one flat colour.
-        let hot = i % 3 == 0;
-        commands.spawn((
-            Sprite {
-                image: fx.spark.clone(),
-                color: if hot {
-                    Color::srgb(1.0, 0.97, 0.86)
-                } else {
-                    Color::srgb(1.0, 0.68, 0.24)
-                },
-                custom_size: Some(Vec2::new(if hot { 11.0 } else { 8.0 }, 2.8)),
-                ..default()
-            },
-            Transform {
-                translation: position.extend(0.62),
-                // Streaks lie along their own flight, so the spray reads as
-                // motion rather than as confetti.
-                rotation: Quat::from_rotation_z(heading.y.atan2(heading.x)),
-                ..default()
-            },
-            crate::vfx::particles::Particle::new(heading * speed, life),
-        ));
-    }
+    commands.queue(crate::vfx::fire_light::Flares(crate::vfx::fire_light::sparks(position, dir, energy.clamp(0.0, 1.0), count)));
 }
 
 /// AFTERLIGHT_FX_SCALE: a filming switch that draws shots and beams this many
@@ -512,7 +412,6 @@ impl Plugin for CombatPlugin {
                 lasers::charge_lasers,
                 lasers::fire_lasers,
                 lasers::resolve_laser_shots,
-                lasers::fade_laser_beams,
             ).chain().after(turret_deck::traverse_turrets).after(missile_defence::spot_missiles))
             .init_resource::<gun_design::GunDesigns>()
             .add_systems(Startup, gun_design::load_gun_designs)
@@ -675,6 +574,6 @@ mod firing_arc_tests {
 mod blast_depth_tests {
     #[test]
     fn blasts_draw_over_the_far_picture() {
-        assert!(super::BLAST_Z > crate::vfx::far_art::SHIP_ART_Z);
+        assert!(crate::vfx::fire_light::LIGHT_Z > crate::vfx::far_art::SHIP_ART_Z);
     }
 }

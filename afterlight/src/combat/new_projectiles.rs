@@ -693,6 +693,7 @@ pub fn fire_weapons_system(
             position: weapon_pos,
             from_player: true,
             gauge_mm: assembly.map(|a| a.stats.gauge_mm),
+            load: assembly.map(|a| a.parts.shell.load()),
         });
 
         // Loaded ammo drives damage type, per-round damage, and penetration.
@@ -801,9 +802,12 @@ pub fn fire_weapons_system(
             ModuleType::Cannon => Color::srgb(1.0, 0.45, 0.05),
             ModuleType::Coilgun => Color::srgb(0.6, 0.8, 1.0),
             ModuleType::Gatling => Color::srgb(1.0, 0.85, 0.2),
-            _ => Color::srgb(0.8, 0.8, 0.4),
+            _ => super::flash_colour(assembly.map(|a| a.parts.shell.load())),
         };
-        spawn_muzzle_flash(&mut commands, &fx, weapon_pos + direction * 30.0, direction, 20.0, flash_color);
+        let gauge = assembly.map(|a| a.stats.gauge_mm);
+        // A built gun's place is its barrel's end already.
+        let ahead = if gauge.is_some() { 4.0 } else { 30.0 };
+        spawn_muzzle_flash(&mut commands, &fx, weapon_pos + direction * ahead, direction, super::flash_size(gauge), flash_color);
         if let (Some(a), true) = (assembly, crate::combat::gun_assembly::trace()) {
             info!("GUN fired {:?}: {:.0} mm at {:.0} u/s, {:.0} damage, next in {:.1} s, {} left",
                 entity, a.stats.gauge_mm, proj_speed, weapon.damage, 1.0 / weapon.fire_rate.max(1e-3), weapon.ammo);
@@ -1019,6 +1023,13 @@ pub fn spawn_ai_round(
             (damage_mult, penetration, None, caliber_scale(module_type), Vec2::new(l, l * 0.25))
         }
     };
+    // Their guns flash as yours do. They never did.
+    let gauge = built.map(|g| g.stats.gauge_mm);
+    let flash = match (built, signature) {
+        (None, Some(_)) => enemy_round_colour(signature),
+        _ => super::flash_colour(built.map(|g| g.parts.shell.load())),
+    };
+    commands.queue(crate::vfx::fire_light::Flares(crate::vfx::fire_light::muzzle(muzzle, direction, super::flash_size(gauge), flash)));
     commands.spawn((
         Sprite {
             image: asset_server.load(ROUND_ART),

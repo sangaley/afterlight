@@ -4,6 +4,7 @@ use rand::Rng;
 use std::collections::HashMap;
 
 use crate::components::{ModuleType, Ship, ShipPhysics};
+use crate::combat::shell::Load;
 use crate::events::*;
 use crate::resources::InputState;
 use crate::states::GameState;
@@ -26,7 +27,7 @@ const WEAPON_FIRE_SOUNDS: bool = true;
 /// to be missed if it stopped, not to be listened to.
 const HUM_VOL: f32 = 0.10;
 const UI_VOL: f32 = 0.45;
-const ALARM_VOL: f32 = 0.40;
+const ALARM_VOL: f32 = 0.30;
 const ENGINE_MAX_VOL: f32 = 0.40;
 
 /// Distance (world units) beyond which off-ship sounds are inaudible.
@@ -86,6 +87,7 @@ pub struct GameAudio {
     /// By voice (tools/audio/build_sfx.py makes them), a few takes each.
     weapons: HashMap<Voice, Vec<Handle<AudioSource>>>,
     hull_hits: Vec<Handle<AudioSource>>,
+    hull_hits_heavy: Vec<Handle<AudioSource>>,
     blast_small: Vec<Handle<AudioSource>>,
     blast_medium: Vec<Handle<AudioSource>>,
     blast_large: Vec<Handle<AudioSource>>,
@@ -94,56 +96,45 @@ pub struct GameAudio {
     /// The ship's own interior, and the station's.
     hum: Handle<AudioSource>,
     alarm_loop: Handle<AudioSource>,
-    ui_select: Vec<Handle<AudioSource>>,
-    ui_terminal: Vec<Handle<AudioSource>>,
-    ui_beeps: Vec<Handle<AudioSource>>,
+    launch: Handle<AudioSource>,
+    /// Mass seating on mass: docking, and a block going into place.
+    clunks: Vec<Handle<AudioSource>>,
+    keys: Vec<Handle<AudioSource>>,
+    info: Handle<AudioSource>,
+    good: Handle<AudioSource>,
+    warning: Handle<AudioSource>,
+    danger: Handle<AudioSource>,
 }
 
 fn load_audio(mut commands: Commands, assets: Res<AssetServer>) {
-    let load_all = |paths: &[&str]| -> Vec<Handle<AudioSource>> {
-        paths.iter().map(|p| assets.load(p.to_string())).collect()
+    let set = |name: &str, n: usize| -> Vec<Handle<AudioSource>> {
+        (1..=n).map(|i| assets.load(format!("audio/{name}_{i}.ogg"))).collect()
     };
-
-    let takes = |name: &str, n: usize| -> Vec<Handle<AudioSource>> {
-        (1..=n).map(|i| assets.load(format!("audio/impacts/{name}_{i}.ogg"))).collect()
-    };
-
+    let one = |name: &str| -> Handle<AudioSource> { assets.load(format!("audio/{name}_1.ogg")) };
     commands.insert_resource(GameAudio {
-        weapons: Voice::ALL
+        weapons: Voice::all()
             .into_iter()
             .map(|v| {
                 let (name, takes) = v.files();
                 (v, (1..=takes).map(|n| assets.load(format!("audio/weapons/{name}_{n}.ogg"))).collect())
             })
             .collect(),
-        hull_hits: takes("hull_hit", 4),
-        blast_small: takes("blast_small", 3),
-        blast_medium: takes("blast_medium", 2),
-        blast_large: takes("blast_large", 2),
-        // engine_rumble_loop: low interior thruster rumble ("thrusters_loop"
-        // by DJT4NN3R, freesound.org/s/347576, CC0) — the Little Robot
-        // engine_*_loop files sounded synthy rather than like an engine.
-        engine_loop: assets.load("audio/engines/engine_rumble_loop.mp3"),
-        warps: load_all(&[
-            "audio/engines/warp_1.mp3",
-            "audio/engines/warp_2.mp3",
-            "audio/engines/warp_3.mp3",
-        ]),
+        hull_hits: set("impacts/hull_hit", 4),
+        hull_hits_heavy: set("impacts/hull_hit_heavy", 3),
+        blast_small: set("impacts/blast_small", 3),
+        blast_medium: set("impacts/blast_medium", 2),
+        blast_large: set("impacts/blast_large", 2),
+        engine_loop: one("ship/engine_loop"),
+        warps: set("ship/warp", 2),
         hum: assets.load("audio/ambient/interior_hum.ogg"),
-        alarm_loop: assets.load("audio/alarms/alarm_loop_1.mp3"),
-        ui_select: load_all(&[
-            "audio/ui/select_1.mp3",
-            "audio/ui/select_2.mp3",
-        ]),
-        ui_terminal: load_all(&[
-            "audio/ui/terminal_1.ogg",
-            "audio/ui/terminal_2.ogg",
-            "audio/ui/terminal_3.ogg",
-        ]),
-        ui_beeps: load_all(&[
-            "audio/ui/beep_1.ogg",
-            "audio/ui/beep_2.ogg",
-        ]),
+        alarm_loop: one("ship/alarm_loop"),
+        launch: one("ship/launch"),
+        clunks: set("ship/clunk", 2),
+        keys: set("interface/key", 3),
+        info: one("interface/info"),
+        good: one("interface/good"),
+        warning: one("interface/warning"),
+        danger: one("interface/danger"),
     });
 }
 
@@ -230,13 +221,20 @@ fn player_pos(ship_query: &Query<&Transform, With<Ship>>) -> Vec2 {
 // WEAPONS
 // ============================================================================
 
+/// The four sizes of built gun, each its own recordings.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Bore {
+    Small,
+    Light,
+    Medium,
+    Big,
+}
+
 /// What a weapon sounds like.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Voice {
-    /// Built guns by bore: under 60 mm the gatling, then these two, with the
-    /// cannon between.
-    LightGun,
-    BigGun,
+    /// A built gun: how big, and what it's throwing.
+    Gun(Bore, Load),
     Cannon,
     Railgun,
     Coilgun,
@@ -251,17 +249,39 @@ enum Voice {
 }
 
 impl Voice {
-    const ALL: [Voice; 13] = [
-        Voice::LightGun, Voice::BigGun,
-        Voice::Cannon, Voice::Railgun, Voice::Coilgun, Voice::Gatling, Voice::Laser, Voice::Plasma,
-        Voice::Ion, Voice::Emp, Voice::Missile, Voice::HeavyMissile, Voice::Cluster,
-    ];
+    fn all() -> Vec<Voice> {
+        let mut all = vec![
+            Voice::Cannon, Voice::Railgun, Voice::Coilgun, Voice::Gatling, Voice::Laser, Voice::Plasma,
+            Voice::Ion, Voice::Emp, Voice::Missile, Voice::HeavyMissile, Voice::Cluster,
+        ];
+        for bore in [Bore::Small, Bore::Light, Bore::Medium, Bore::Big] {
+            for load in [Load::Ap, Load::He, Load::Frag, Load::Heat, Load::Emp, Load::Fire] {
+                all.push(Voice::Gun(bore, load));
+            }
+        }
+        all
+    }
 
     /// Its files' name, and how many takes there are.
-    fn files(self) -> (&'static str, usize) {
-        match self {
-            Voice::LightGun => ("gun_light", 3),
-            Voice::BigGun => ("gun_big", 2),
+    fn files(self) -> (String, usize) {
+        let (name, takes) = match self {
+            Voice::Gun(bore, load) => {
+                let bore = match bore {
+                    Bore::Small => "small",
+                    Bore::Light => "light",
+                    Bore::Medium => "medium",
+                    Bore::Big => "big",
+                };
+                let load = match load {
+                    Load::Ap => "ap",
+                    Load::He => "he",
+                    Load::Frag => "frag",
+                    Load::Heat => "heat",
+                    Load::Emp => "emp",
+                    Load::Fire => "fire",
+                };
+                return (format!("gun_{bore}_{load}"), 2);
+            }
             Voice::Cannon => ("cannon", 3),
             Voice::Railgun => ("railgun", 2),
             Voice::Coilgun => ("coilgun", 2),
@@ -273,7 +293,8 @@ impl Voice {
             Voice::Missile => ("missile", 2),
             Voice::HeavyMissile => ("missile_heavy", 2),
             Voice::Cluster => ("cluster", 2),
-        }
+        };
+        (name.to_string(), takes)
     }
 
     /// Volume, and the least seconds between two of them. The gatling's keeps
@@ -281,8 +302,10 @@ impl Voice {
     /// burns) starts the next stretch of beam as the last one fades.
     fn level(self) -> (f32, f64) {
         match self {
-            Voice::LightGun => (0.55, 0.07),
-            Voice::BigGun => (0.95, 0.12),
+            Voice::Gun(Bore::Small, _) => (0.42, 0.06),
+            Voice::Gun(Bore::Light, _) => (0.70, 0.09),
+            Voice::Gun(Bore::Medium, _) => (0.90, 0.10),
+            Voice::Gun(Bore::Big, _) => (1.10, 0.12),
             Voice::Cannon => (0.75, 0.07),
             Voice::Railgun => (0.80, 0.07),
             Voice::Coilgun => (0.60, 0.07),
@@ -299,19 +322,19 @@ impl Voice {
 }
 
 /// A weapon's voice and pitch. A built gun goes by its bore (20 to 500 mm,
-/// 60 as it comes): four voices, each a little deeper as the bore grows, so
-/// what's shooting can be told by ear.
-fn voice_of(weapon: ModuleType, gauge_mm: Option<f32>) -> Option<(Voice, f32)> {
+/// 60 as it comes) and its shell: four sizes, each deeper still as the bore
+/// grows, so what's shooting can be told by ear.
+fn voice_of(weapon: ModuleType, gauge_mm: Option<f32>, load: Option<Load>) -> Option<(Voice, f32)> {
     let voice = match weapon {
         ModuleType::FiringPiece => {
             let mm = gauge_mm.unwrap_or(60.0).max(1.0);
-            let (voice, recorded_at) = match mm {
-                mm if mm < 60.0 => (Voice::Gatling, 40.0),
-                mm if mm < 110.0 => (Voice::LightGun, 60.0),
-                mm if mm < 260.0 => (Voice::Cannon, 170.0),
-                _ => (Voice::BigGun, 340.0),
+            let (bore, made_for) = match mm {
+                mm if mm < 60.0 => (Bore::Small, 40.0),
+                mm if mm < 110.0 => (Bore::Light, 60.0),
+                mm if mm < 260.0 => (Bore::Medium, 170.0),
+                _ => (Bore::Big, 340.0),
             };
-            return Some((voice, (recorded_at / mm).powf(0.3).clamp(0.8, 1.25)));
+            return Some((Voice::Gun(bore, load.unwrap_or(Load::Ap)), (made_for / mm).powf(0.25).clamp(0.85, 1.15)));
         }
         ModuleType::Cannon => Voice::Cannon,
         ModuleType::Railgun => Voice::Railgun,
@@ -350,7 +373,7 @@ fn weapon_fired_audio(
     let ppos = player_pos(&ship_query);
 
     for ev in events.read() {
-        let Some((voice, speed)) = voice_of(ev.weapon_type, ev.gauge_mm) else { continue };
+        let Some((voice, speed)) = voice_of(ev.weapon_type, ev.gauge_mm, ev.load) else { continue };
         let (base_vol, gap) = voice.level();
         let key = (voice, ev.from_player);
         if now - last_played.get(&key).copied().unwrap_or(f64::MIN) < gap {
@@ -382,6 +405,9 @@ fn explosion_audio(
     ship_query: Query<&Transform, With<Ship>>,
     time: Res<Time>,
     mut last_hull_crunch: Local<f64>,
+    // Yours and theirs: a magazine going takes a dozen modules in one frame,
+    // and a dozen deep blasts on top of each other only crackle.
+    mut last_blast: Local<[f64; 2]>,
     mut commands: Commands,
 ) {
     let Some(audio) = audio else { return };
@@ -389,8 +415,13 @@ fn explosion_audio(
     let ppos = player_pos(&ship_query);
     let sfx = SFX_VOL * settings.sfx_volume;
 
+    let now = time.elapsed_secs_f64();
+    const BLAST_GAP: f64 = 0.16;
+
     // Module detonations happen on the player's own ship — full volume.
     for _ in module_exploded.read() {
+        if now - last_blast[0] < BLAST_GAP { continue; }
+        last_blast[0] = now;
         let take = pick(&mut rng, &audio.blast_medium).clone();
         play_pitched(&mut commands, &mut rng, take, 0.8 * sfx, 1.0);
     }
@@ -398,7 +429,10 @@ fn explosion_audio(
     // Cook-offs on other ships: a bigger blast (a reactor, a full magazine)
     // is a deeper one, and not only a louder one.
     for ev in ai_module_exploded.read() {
+        if now - last_blast[1] < BLAST_GAP { continue; }
         let vol = attenuate(0.7 * sfx, ev.position.distance(ppos));
+        if vol < 0.01 { continue; }
+        last_blast[1] = now;
         let big = ev.blast_damage >= 50.0;
         let take = pick(&mut rng, if big { &audio.blast_medium } else { &audio.blast_small }).clone();
         play_pitched(&mut commands, &mut rng, take, vol, 1.0);
@@ -412,12 +446,11 @@ fn explosion_audio(
 
     // Individual hull blocks popping — quiet, rate-limited so a volley
     // chewing through armor doesn't stack 15 copies in one frame.
-    let now = time.elapsed_secs_f64();
     for _ in hull_destroyed.read() {
         if now - *last_hull_crunch < 0.2 { continue; }
         *last_hull_crunch = now;
         let take = pick(&mut rng, &audio.blast_small).clone();
-        play_pitched(&mut commands, &mut rng, take, 0.4 * sfx, 1.15);
+        play_pitched(&mut commands, &mut rng, take, 0.4 * sfx, 1.0);
     }
 }
 
@@ -476,7 +509,7 @@ fn warp_audio(
     let Some(audio) = audio else { return };
     let mut rng = rand::thread_rng();
     for _ in jumps.read() {
-        play_oneshot(&mut commands, pick(&mut rng, &audio.warps).clone(), 0.7 * SFX_VOL * settings.sfx_volume);
+        play_oneshot(&mut commands, pick(&mut rng, &audio.warps).clone(), 0.95 * SFX_VOL * settings.sfx_volume);
     }
 }
 
@@ -588,8 +621,8 @@ fn ship_damaged_audio(
     // Scale with the size of the hit so a graze and a shell are different.
     let weight = (heaviest / 120.0).clamp(0.0, 1.0);
     let mut rng = rand::thread_rng();
-    let take = pick(&mut rng, &audio.hull_hits).clone();
-    play_pitched(&mut commands, &mut rng, take, (0.22 + weight * 0.45) * SFX_VOL * settings.sfx_volume, 1.2 - 0.4 * weight);
+    let take = pick(&mut rng, if weight > 0.4 { &audio.hull_hits_heavy } else { &audio.hull_hits }).clone();
+    play_pitched(&mut commands, &mut rng, take, (0.22 + weight * 0.45) * SFX_VOL * settings.sfx_volume, 1.08 - 0.16 * weight);
 }
 
 /// Nothing marked launch — the most cinematic beat in the first minute.
@@ -599,13 +632,7 @@ fn launch_audio(
     mut commands: Commands,
 ) {
     let Some(audio) = audio else { return };
-    if let Some(sound) = audio.warps.first() {
-        commands.spawn((
-            AudioPlayer(sound.clone()),
-            PlaybackSettings::DESPAWN
-                .with_volume(Volume::Linear(0.45 * SFX_VOL * settings.sfx_volume)),
-        ));
-    }
+    play_oneshot(&mut commands, audio.launch.clone(), 0.7 * SFX_VOL * settings.sfx_volume);
 }
 
 /// Keep the hum in step with the SFX slider while it changes live.
@@ -663,6 +690,9 @@ fn engine_loop_volume(
     let rate = if target > *current { 6.0 } else { 2.5 };
     *current += (target - *current) * (rate * time.delta_secs()).min(1.0);
     sink.set_volume(Volume::Linear(*current * master(&global)));
+    // Harder is higher, a little: the drive working rather than turned up.
+    let drive = (*current / (ENGINE_MAX_VOL * settings.sfx_volume).max(0.001)).clamp(0.0, 1.0);
+    sink.set_speed(0.78 + 0.3 * drive);
 }
 
 // ============================================================================
@@ -679,7 +709,7 @@ fn ui_click_audio(
     let mut rng = rand::thread_rng();
     for interaction in interactions.iter() {
         if *interaction == Interaction::Pressed {
-            play_oneshot(&mut commands, pick(&mut rng, &audio.ui_select).clone(), UI_VOL * settings.ui_volume);
+            play_oneshot(&mut commands, pick(&mut rng, &audio.keys).clone(), UI_VOL * settings.ui_volume);
         }
     }
 }
@@ -698,10 +728,10 @@ fn notification_audio(
         if now - *last < 0.25 { continue; }
         *last = now;
         let handle = match ev.notification_type {
-            NotificationType::Info => audio.ui_terminal[0].clone(),
-            NotificationType::Success => audio.ui_terminal[1].clone(),
-            NotificationType::Warning => audio.ui_beeps[0].clone(),
-            NotificationType::Danger => audio.ui_beeps[1].clone(),
+            NotificationType::Info => audio.info.clone(),
+            NotificationType::Success => audio.good.clone(),
+            NotificationType::Warning => audio.warning.clone(),
+            NotificationType::Danger => audio.danger.clone(),
         };
         play_oneshot(&mut commands, handle, UI_VOL * settings.ui_volume);
     }
@@ -715,11 +745,15 @@ fn build_audio(
     mut commands: Commands,
 ) {
     let Some(audio) = audio else { return };
+    let mut rng = rand::thread_rng();
+    let vol = 0.45 * UI_VOL * settings.ui_volume.max(settings.sfx_volume * 0.5);
     for _ in placed.read() {
-        play_oneshot(&mut commands, audio.ui_terminal[2].clone(), UI_VOL * settings.ui_volume);
+        let take = pick(&mut rng, &audio.clunks).clone();
+        play_pitched(&mut commands, &mut rng, take, vol, 1.5);
     }
     for _ in removed.read() {
-        play_oneshot(&mut commands, audio.ui_beeps[0].clone(), UI_VOL * 0.8 * settings.ui_volume);
+        let take = pick(&mut rng, &audio.clunks).clone();
+        play_pitched(&mut commands, &mut rng, take, vol * 0.8, 1.2);
     }
 }
 
@@ -733,12 +767,8 @@ fn docking_audio(
     mut commands: Commands,
 ) {
     let Some(audio) = audio else { return };
-    if let Some(sound) = audio.ui_terminal.first() {
-        commands.spawn((
-            AudioPlayer(sound.clone()),
-            PlaybackSettings::DESPAWN
-                .with_volume(Volume::Linear(0.6 * UI_VOL * settings.ui_volume)),
-        ));
+    if let Some(sound) = audio.clunks.first() {
+        play_oneshot(&mut commands, sound.clone(), 0.75 * SFX_VOL * settings.sfx_volume);
     }
 }
 
@@ -752,15 +782,27 @@ mod tests {
     fn every_gun_makes_a_sound() {
         use ModuleType::*;
         for w in [FiringPiece, Cannon, Railgun, Coilgun, Gatling, Laser, PlasmaCaster, IonDisruptor, EMPPulse, HeavyMissile, GuidedMissile, ClusterRocket, LaunchPad, RailLauncher, VlsSilo] {
-            assert!(voice_of(w, None).is_some(), "{w:?} is silent");
+            assert!(voice_of(w, None, None).is_some(), "{w:?} is silent");
         }
     }
 
     #[test]
     fn a_bigger_bore_is_a_deeper_gun() {
-        let at = |mm| voice_of(ModuleType::FiringPiece, Some(mm)).unwrap();
-        assert_eq!([20.0, 60.0, 170.0, 500.0].map(|mm| at(mm).0), [Voice::Gatling, Voice::LightGun, Voice::Cannon, Voice::BigGun]);
+        let at = |mm| voice_of(ModuleType::FiringPiece, Some(mm), Some(Load::He)).unwrap();
+        assert_eq!([20.0, 60.0, 170.0, 500.0].map(|mm| at(mm).0), [Bore::Small, Bore::Light, Bore::Medium, Bore::Big].map(|b| Voice::Gun(b, Load::He)));
         assert!(at(500.0).1 < at(280.0).1 && at(225.0).1 < at(115.0).1);
+    }
+
+    #[test]
+    fn the_shell_changes_the_shot() {
+        use crate::combat::shell::{ShellBody, ShellDesign, ShellHead};
+        let load = |head, bodies: &[ShellBody]| ShellDesign { head, bodies: bodies.to_vec(), ..default() }.load();
+        assert_eq!(load(ShellHead::Ap, &[ShellBody::Solid]), Load::Ap);
+        assert_eq!(load(ShellHead::Ap, &[ShellBody::He]), Load::He);
+        assert_eq!(load(ShellHead::Heat, &[ShellBody::Solid]), Load::Heat);
+        assert_eq!(load(ShellHead::Frag, &[ShellBody::Frag, ShellBody::ProximityFuse]), Load::Frag);
+        assert_eq!(load(ShellHead::Emp, &[]), Load::Emp);
+        assert_eq!(load(ShellHead::Incendiary, &[]), Load::Fire);
     }
 
     /// A star's heat and a fire aboard aren't something hitting the ship.
@@ -780,16 +822,19 @@ mod tests {
             let heard = bevy::audio::Decodable::decoder(&AudioSource { bytes: bytes.into() }).take(4000).count();
             assert_eq!(heard, 4000, "{file} decodes to {heard} samples");
         };
-        for v in Voice::ALL {
+        for v in Voice::all() {
             let (name, takes) = v.files();
             for n in 1..=takes {
                 plays(format!("weapons/{name}_{n}.ogg"));
             }
         }
-        for (name, takes) in [("hull_hit", 4), ("blast_small", 3), ("blast_medium", 2), ("blast_large", 2)] {
+        for (name, takes) in [("hull_hit", 4), ("hull_hit_heavy", 3), ("blast_small", 3), ("blast_medium", 2), ("blast_large", 2)] {
             for n in 1..=takes {
                 plays(format!("impacts/{name}_{n}.ogg"));
             }
+        }
+        for name in ["ship/engine_loop_1", "ship/warp_1", "ship/warp_2", "ship/launch_1", "ship/clunk_1", "ship/clunk_2", "ship/alarm_loop_1", "interface/info_1", "interface/good_1", "interface/warning_1", "interface/danger_1"] {
+            plays(format!("{name}.ogg"));
         }
     }
 

@@ -385,6 +385,7 @@ pub fn ai_weapon_fire_system(
                 position: muzzle,
                 from_player: false,
                 gauge_mm: gun.map(|(g, _)| g.stats.gauge_mm),
+                load: gun.map(|(g, _)| g.parts.shell.load()),
             });
 
             // Muzzle speed: the SAME per-weapon base the player's own guns

@@ -19,6 +19,7 @@ pub mod starfield;
 pub mod procedural_textures;
 pub mod debris;
 pub mod effect_textures;
+pub mod fire_light;
 
 use bevy::prelude::*;
 use crate::states::GameState;
@@ -53,6 +54,7 @@ pub struct VfxPlugin;
 impl Plugin for VfxPlugin {
     fn build(&self, app: &mut App) {
         app
+            .add_plugins(fire_light::FireLightPlugin)
             .add_systems(Startup, (
                 procedural_textures::generate_celestial_textures,
                 effect_textures::load_effect_textures,
@@ -64,7 +66,6 @@ impl Plugin for VfxPlugin {
                     celestial_visuals::animate_star_flare_buildup,
                     celestial_visuals::animate_black_hole_disk,
                     celestial_visuals::animate_planet_atmosphere,
-                    particles::spawn_engine_particles,
                     particles::spawn_breach_particles,
                     particles::update_particles,
                     particles::update_blasts,

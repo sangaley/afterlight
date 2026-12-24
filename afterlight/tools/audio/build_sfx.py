@@ -7,7 +7,8 @@
 Every weapon gets its own voice, made here from first principles (tuned
 thumps, shaped noise, struck-metal partials, sweeps) and, where a blast wants
 real air in it, layered over the recordings already in assets/audio (see
-CREDITS.md). Nothing is downloaded. The same seed gives the same files.
+CREDITS.md). The guns and blasts stand on real ones, in tools/audio/recordings:
+a synthesized thump alone sounds like a toy. The same seed gives the same files.
 
 Needs numpy, ffmpeg (to read the recordings) and oggenc.
 """
@@ -21,6 +22,7 @@ import numpy as np
 SR = 44100
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 AUDIO = os.path.join(ROOT, "assets", "audio")
+FIELD = os.path.join(ROOT, "tools", "audio", "recordings")  # real guns, CC0
 rng = np.random.default_rng(20261223)
 
 
@@ -146,35 +148,89 @@ def recording(rel, seconds=None):
     return x / (np.max(np.abs(x)) + 1e-9)
 
 
+def field(name, start, seconds, rate=1.0):
+    """A stretch of a real gun going off. Under 1.0 `rate` slows it: bigger."""
+    x = recording(os.path.join(FIELD, name + ".mp3"))[int(start * SR):]
+    x = np.interp(np.arange(0, len(x) - 1, rate), np.arange(len(x)), x)[: int(seconds * SR)]
+    n = min(int(0.25 * SR), len(x) // 3)
+    x[-n:] *= np.linspace(1, 0, n)
+    return x / (np.max(np.abs(x)) + 1e-9)
+
+
+def weight(freq, tau, seconds=None):
+    """The part you feel. Barely falls in pitch (a tone that dives is a toy
+    drum), and is half noise, so it's pressure and not a note."""
+    seconds = seconds or tau * 5
+    t = t_of(seconds)
+    f = freq * (0.85 + 0.45 * np.exp(-t / 0.03))
+    tone = np.sin(2 * np.pi * np.cumsum(f) / SR)
+    air = band(noise(seconds), freq * 0.5, freq * 1.7, 3.0)
+    air /= np.max(np.abs(air))
+    return (tone + 0.8 * air) * decay(seconds, tau, 0.003)
+
+
 # ---------------------------------------------------------------- weapons
 
+# name: (rate of the recordings, Hz of the weight, its tail, length)
+BORES = {
+    "small": (1.25, 74, 0.05, 0.42),  # 40 mm
+    "light": (0.92, 56, 0.17, 1.3),  # 60 mm
+    "medium": (0.74, 45, 0.30, 2.2),  # 170 mm
+    "big": (0.55, 35, 0.52, 3.6),  # 340 mm
+}
+LOADS = ["ap", "he", "frag", "heat", "emp", "fire"]
+
+
+def gun(bore, load, v):
+    """A built gun: its bore sets how big, its shell sets what kind of bang."""
+    rate, hz, tau, secs = BORES[bore]
+    rate *= 1 - 0.05 * v
+    if load == "he":  # more powder and a fat slow shell
+        rate, hz, tau = rate * 0.88, hz * 0.9, tau * 1.25
+    if load in ("ap", "heat"):
+        tau *= 0.85
+    t = t_of(secs)
+    boom = field("deep_boom_cannon", 0.0, secs, rate)
+    tank = field("tank_shots", 8.5 if v % 2 else 3.45, secs, rate) * np.exp(-t / (secs * 0.4))
+    real = field("cannon", 0.1, secs, rate) * np.exp(-t / (secs * 0.5))
+    crack = band(noise(0.1), 500, 4500) * decay(0.1, 0.014 / rate)
+    k = {"ap": 0.8, "he": 0.25, "frag": 0.45, "heat": 0.6, "emp": 0.35, "fire": 0.3}[load]
+    bang = [(weight(hz, tau, min(secs, tau * 6)), 1.0, 0), (boom, 0.8, 0), (tank, 0.55, 0), (real, 0.6, 0), (crack, k, 0)]
+    layers = []
+    long = np.exp(-t / (tau * 2.2))
+    if load == "ap":  # the shell's own shock wave, right behind the bang
+        whip = band(noise(0.05), 1500, 7000) * decay(0.05, 0.005)
+        layers += [(whip, 1.0, 0.004), (whip, 0.7, 0.022 / rate)]
+    elif load == "he":
+        layers += [(weight(hz * 0.8, tau * 1.2, min(secs, tau * 6)), 0.6, 0.05 / rate)]
+    elif load == "frag":  # the case tearing up
+        layers += [(crackle(secs, 420, 350, 3000) * np.minimum(t / 0.02, 1) * long, 1.6, 0.012)]
+    elif load == "heat":  # a jet: air screaming through a small hole
+        hiss = closing(band(noise(secs), 500, None), 5500, 500, tau * 0.7) * np.minimum(t / 0.01, 1) * long
+        layers += [(hiss, 1.1, 0.008)]
+    elif load == "emp":
+        arcs = crackle(secs, 1500, 700, 5000) * long
+        growl = np.sign(np.sin(2 * np.pi * hz * 1.7 * t)) * (0.5 + 0.5 * np.sin(2 * np.pi * 27 * t)) * long
+        layers += [(arcs, 1.5, 0.01), (band(growl, 60, 900), 0.6, 0.01)]
+    elif load == "fire":  # burning as it leaves
+        flame = band(noise(secs), 110, 1300) * (1 + 0.5 * band(noise(secs), None, 14) * 12) * np.minimum(t / 0.06, 1) * np.exp(-t / (tau * 3))
+        layers += [(flame / np.max(np.abs(flame)), 1.0, 0.02)]
+    shape = np.exp(-t / (tau * (2.6 if load in ("he", "fire") else 1.9)))
+    x = carry(mix(*bang), 0.8, 0.55)
+    x[: len(shape)] *= shape[: len(x)]
+    x = x / np.max(np.abs(x))
+    if layers:
+        x = mix((x, 1.0, 0), (mix(*layers), 0.5, 0))
+    x = band(x, 24, 6500, 1.5)
+    if bore != "small":
+        x = room(x, 0.8 + secs * 0.5, 0.13, 50, 2200)
+    # the bang fills the top; everything after it falls away
+    return finish(x, 1.7, secs * 0.15)
+
+
 def cannon(v):
-    """A big gun: the thump you feel, the crack, the barrel's roar after."""
-    low = 82 - 6 * v
-    thump = sweep(0.5, low * 2.1, low * 0.5) * decay(0.5, 0.11)
-    crack = band(noise(0.09), 1400, 9000) * decay(0.09, 0.012)
-    roar = closing(band(noise(0.7), 90, None), 5200, 240, 0.09) * decay(0.7, 0.16)
-    real = recording("weapons/heavy_cannon_2.mp3", 0.9)
-    return finish(room(carry(mix((thump, 1.0, 0), (crack, 0.7, 0), (roar, 0.9, 0.004), (real, 0.45, 0)), 0.5), 1.1, 0.22), 2.2)
-
-
-def gun_light(v):
-    """The gun as it comes, 60 mm: a hard bark with little behind it."""
-    thump = sweep(0.2, 330 - 18 * v, 92) * decay(0.2, 0.04)
-    crack = band(noise(0.06), 1700, 10000) * decay(0.06, 0.008)
-    bark = closing(band(noise(0.3), 220, None), 4800, 420, 0.04) * decay(0.3, 0.055)
-    return finish(room(mix((thump, 1.0, 0), (crack, 0.7, 0), (bark, 0.9, 0.001)), 0.6, 0.16, 200, 5000), 2.1)
-
-
-def gun_big(v):
-    """340 mm and up: the slam, then it rolls off across nothing at all."""
-    thump = sweep(1.0, 125 - 8 * v, 30, 3.5) * decay(1.0, 0.24)
-    crack = band(noise(0.14), 900, 7000) * decay(0.14, 0.02)
-    roar = closing(band(noise(1.6), 70, None), 4200, 170, 0.16) * decay(1.6, 0.36)
-    breech = struck(0.5, [(310, 1.0), (742, 0.6), (1190, 0.4)], 0.1, 0.03)
-    real = recording("weapons/heavy_cannon_2.mp3", 1.2)
-    layers = mix((thump, 1.0, 0), (crack, 0.7, 0), (roar, 1.0, 0.006), (real, 0.35, 0), (breech, 0.12, 0.28))
-    return finish(room(carry(layers, 0.5), 1.8, 0.28), 2.5, 0.3)
+    """The one-piece cannon module: a medium gun firing solid shot."""
+    return gun("medium", "ap", v)
 
 
 def railgun(v):
@@ -184,7 +240,8 @@ def railgun(v):
     ring = struck(0.5, [(2130, 1.0), (3410, 0.7), (5190, 0.5), (7650, 0.3)], 0.12, 0.02)
     punch = sweep(0.16, 150, 52) * decay(0.16, 0.045)
     hiss = band(noise(0.35), 5000, None) * decay(0.35, 0.09)
-    return finish(room(mix((snap, 1.0, 0), (zap, 0.6, 0.001), (ring, 0.22, 0.004), (punch, 0.85, 0), (hiss, 0.16, 0.01)), 0.8, 0.2, 400, 9000), 1.8)
+    boom = field("deep_boom_cannon", 0.0, 1.4, 0.95)
+    return finish(room(carry(mix((snap, 0.8, 0), (zap, 0.35, 0.001), (ring, 0.1, 0.004), (punch, 0.4, 0), (hiss, 0.12, 0.01), (weight(46, 0.2), 1.0, 0), (boom, 0.7, 0)), 0.8, 0.5), 1.2, 0.2, 60, 5000), 1.6, 0.2)
 
 
 def coilgun(v):
@@ -195,15 +252,11 @@ def coilgun(v):
     phase = 2 * np.pi * np.cumsum(f) / SR
     whum = (np.sin(phase) + 0.5 * np.sin(2 * phase) + 0.33 * np.sin(3 * phase)) * decay(0.26, 0.07, 0.004)
     tick = band(noise(0.03), 2200, 8000) * decay(0.03, 0.005)
-    return finish(room(mix((thunk, 1.0, 0), (band(whum, None, 1500), 0.55, 0), (tick, 0.4, 0)), 0.5, 0.12), 1.7)
+    return finish(room(carry(mix((thunk, 0.5, 0), (band(whum, None, 900), 0.5, 0), (tick, 0.25, 0), (weight(54, 0.13), 1.0, 0)), 0.8, 0.5), 0.9, 0.16, 60, 3000), 1.6, 0.1)
 
 
 def gatling(v):
-    """One round of many: short, dry and hard, so a burst is a burst."""
-    thump = sweep(0.07, 250 - 12 * v, 110) * decay(0.07, 0.016)
-    tick = band(noise(0.05), 1800 + 200 * v, 9500) * decay(0.05, 0.007)
-    body = band(noise(0.09), 300, 1600) * decay(0.09, 0.02)
-    return finish(mix((thump, 0.9, 0), (tick, 0.75, 0), (body, 0.5, 0.001)), 2.0, 0.02)
+    return gun("small", "ap", v)
 
 
 def laser(v):
@@ -227,7 +280,7 @@ def plasma(v):
     bloom = sweep(secs, 190, 58, 3.0) * decay(secs, 0.14, 0.006)
     fizz = crackle(secs, 900, 1800, 7000) * np.exp(-t / 0.25)
     wobble = np.sin(2 * np.pi * (240 + 20 * v) * t + 6 * np.sin(2 * np.pi * 31 * t)) * decay(secs, 0.12, 0.004)
-    return finish(room(mix((whoosh, 0.9, 0), (bloom, 0.9, 0), (fizz, 0.5, 0.01), (band(wobble, None, 2000), 0.35, 0)), 0.8, 0.2), 1.6)
+    return finish(room(mix((whoosh, 0.9, 0), (bloom, 0.9, 0), (fizz, 0.3, 0.01), (band(wobble, None, 1200), 0.3, 0), (weight(48, 0.2), 1.1, 0)), 1.0, 0.2, 60, 3000), 1.5, 0.1)
 
 
 def ion(v):
@@ -239,7 +292,7 @@ def ion(v):
     buzz = band(buzz, 100, 2600) * decay(secs, 0.11, 0.002)
     snap = band(noise(0.025), 2500, None) * decay(0.025, 0.004)
     drop = sweep(0.2, 2600, 300, 5.0) * decay(0.2, 0.05)
-    return finish(room(mix((arcs, 0.9, 0), (buzz, 0.55, 0), (snap, 0.8, 0), (drop, 0.3, 0)), 0.6, 0.15, 300, 8000), 1.6)
+    return finish(room(mix((arcs, 0.9, 0), (buzz, 0.55, 0), (snap, 0.5, 0), (drop, 0.12, 0), (weight(60, 0.12), 1.0, 0)), 0.8, 0.15, 60, 5000), 2.0, 0.1)
 
 
 def emp(_):
@@ -250,7 +303,7 @@ def emp(_):
     ringmod = np.sin(2 * np.pi * 740 * t) * np.sin(2 * np.pi * 93 * t) * decay(secs, 0.2, 0.01)
     whine = sweep(0.5, 900, 5200, 2.0) * np.minimum(t_of(0.5) / 0.3, 1.0) ** 2 * np.minimum((0.5 - t_of(0.5)) / 0.01, 1.0)
     arcs = crackle(secs, 700, 2000, 8000) * np.exp(-t / 0.4)
-    return finish(room(mix((drop, 1.0, 0), (ringmod, 0.3, 0), (whine, 0.14, 0), (arcs, 0.35, 0.45)), 1.2, 0.25), 1.9)
+    return finish(room(mix((drop, 1.0, 0), (ringmod, 0.2, 0), (whine, 0.06, 0), (arcs, 0.3, 0.45), (weight(36, 0.5), 1.0, 0)), 1.6, 0.25, 40, 3000), 1.6, 0.3)
 
 
 def missile(v, heavy=False):
@@ -262,7 +315,10 @@ def missile(v, heavy=False):
     hiss *= np.minimum(t / 0.03, 1.0) * np.exp(-t / (secs * 0.36))
     rumble = band(noise(secs), 45, 240 if heavy else 320) * np.minimum(t / 0.05, 1.0) * np.exp(-t / (secs * 0.3))
     flutter = 1.0 + 0.18 * np.sin(2 * np.pi * (23 + 4 * v) * t)
-    return finish(room(mix((pop, 0.8, 0), (hiss * flutter, 0.9, 0.01), (rumble * flutter, 1.0 if heavy else 0.6, 0.01)), 1.0, 0.2), 1.7, 0.2)
+    kick = weight(40 if heavy else 54, 0.3 if heavy else 0.17)
+    rumble /= np.max(np.abs(rumble))
+    hiss = band(hiss, None, 2600)
+    return finish(room(carry(mix((pop, 0.3, 0), (kick, 1.0, 0), (hiss * flutter, 0.6, 0.01), (rumble * flutter, 1.0, 0.02)), 0.85, 0.5), 1.2, 0.2, 50, 2500), 1.6, 0.3)
 
 
 def cluster(v):
@@ -274,53 +330,147 @@ def cluster(v):
 # ---------------------------------------------------------------- impacts
 
 def hull_hit(v):
-    """A round into plate: a thud you feel through the deck and the plate answering."""
-    thud = sweep(0.14, 260 - 20 * v, 64) * decay(0.14, 0.035)
-    base = [520, 610, 450, 700][v % 4]
-    clank = struck(0.3, [(base, 1.0), (base * 2.32, 0.7), (base * 3.9, 0.45), (base * 5.63, 0.3), (base * 8.1, 0.15)], 0.07, 0.03)
-    grit = band(noise(0.06), 900, 7000) * decay(0.06, 0.01)
-    return finish(room(mix((thud, 1.0, 0), (clank, 0.4, 0.001), (grit, 0.45, 0)), 0.5, 0.2, 150, 4000), 1.9, 0.05)
+    """A small round into thick plate, heard from inside: a dull knock. No
+    ring to it; a plate that rings is a tin."""
+    knock = field("deep_boom_cannon", 0.0, 0.5, 1.5 - 0.08 * v) * decay(0.5, 0.11)
+    plate = struck(0.3, [(118 + 14 * v, 1.0), (203, 0.6), (331, 0.3)], 0.06, 0.05)
+    grit = band(noise(0.05), 300, 2200) * decay(0.05, 0.01)
+    return finish(room(carry(mix((weight(64 - 3 * v, 0.07), 1.0, 0), (knock, 0.6, 0), (plate, 0.35, 0.001), (grit, 0.35, 0)), 0.85, 0.5), 0.8, 0.2, 50, 1500), 1.6, 0.1)
 
 
-def blast(seconds, sub_from, sub_tau, top, shut_tau, grit_rate, real=None, real_gain=0.0):
+def hull_hit_heavy(v):
+    """A big one: the whole ship takes it, and the frame groans after."""
+    slam = field("deep_boom_cannon", 0.0, 1.6, 0.8 - 0.05 * v)
+    crunch = field("tank_explosion", 0.0, 1.2, 0.6) * decay(1.2, 0.12)
+    frame = struck(1.2, [(58 + 5 * v, 1.0), (97, 0.7), (161, 0.4)], 0.35, 0.04) * np.minimum(t_of(1.2) / 0.05, 1)
+    return finish(room(carry(mix((weight(40, 0.28), 1.0, 0), (slam, 0.9, 0), (crunch, 0.5, 0), (frame, 0.3, 0.03)), 0.85, 0.5), 1.5, 0.22, 40, 1500), 1.8, 0.3)
+
+
+def blast(seconds, hz, tau, rate, top, grit_rate, real=None, real_gain=0.0):
     t = t_of(seconds)
-    sub = sweep(seconds, sub_from, sub_from * 0.32, 3.0) * decay(seconds, sub_tau, 0.003)
-    body = closing(band(noise(seconds), 60, None), top, 160, shut_tau) * decay(seconds, seconds * 0.24, 0.002)
-    snap = band(noise(0.05), 1200, None) * decay(0.05, 0.008)
-    grit = crackle(seconds, grit_rate, 1200, 8000) * np.minimum(t / 0.08, 1.0) * np.exp(-t / (seconds * 0.35))
-    layers = [(sub, 1.0, 0), (body, 1.2, 0.002), (snap, 0.5, 0), (grit, 0.35, 0.05)]
+    boom = field("large_cannon", 0.0, seconds, rate)
+    burst = field("tank_explosion", 0.0, seconds, rate) * np.exp(-t / (seconds * 0.3))
+    deep = field("deep_boom_cannon", 0.0, seconds, rate)
+    body = closing(band(noise(seconds), 40, None), top, 110, tau * 0.5) * decay(seconds, tau, 0.003)
+    grit = crackle(seconds, grit_rate, 400, 3000) * np.minimum(t / 0.08, 1.0) * np.exp(-t / (seconds * 0.3))
+    layers = [(weight(hz, tau, seconds), 1.0, 0), (deep, 0.8, 0), (boom, 0.6, 0), (burst, 0.6, 0), (body, 0.6, 0.002), (grit, 0.3, 0.05)]
     if real is not None:
         layers.append((real, real_gain, 0))
-    return carry(mix(*layers))
+    return band(carry(mix(*layers), 0.85, 0.5), 22, 6000, 1.5)
 
 
 def explosion_small(v):
     """A block or a module going."""
     real = recording(f"impacts/explosion_{1 + v % 2}.ogg", 0.8)
-    return finish(room(blast(0.7, 150 - 10 * v, 0.1, 5200, 0.07, 500, real, 0.5), 0.9, 0.22), 2.1, 0.1)
+    return finish(room(blast(1.1, 56 - 4 * v, 0.2, 0.95, 3500, 500, real, 0.3), 1.2, 0.2, 50, 2500), 1.8, 0.2)
 
 
 def explosion_medium(v):
     """A magazine or a reactor: the same, with a floor to it."""
     real = recording("impacts/explosion_deep.mp3", 1.6)
-    return finish(room(blast(1.5, 105 - 8 * v, 0.24, 4200, 0.13, 800, real, 0.6), 1.4, 0.26), 2.3, 0.25)
+    return finish(room(blast(2.4, 42 - 3 * v, 0.45, 0.7, 3000, 700, real, 0.6), 1.8, 0.24, 40, 2200), 1.9, 0.4)
 
 
 def explosion_large(v):
     """A ship: a long blast, then what's left of it coming apart."""
     real = recording("impacts/explosion_large.mp3", 3.2)
-    first = blast(3.0, 84 - 6 * v, 0.5, 3600, 0.22, 1100, real, 0.7)
-    second = blast(1.2, 120, 0.2, 3000, 0.1, 600) * 0.6
+    first = blast(4.2, 32 - 2 * v, 0.9, 0.5, 2600, 900, real, 0.7)
+    second = blast(2.0, 44, 0.4, 0.7, 2600, 600) * 0.8
     groan = band(noise(2.4), 50, 260) * decay(2.4, 0.9, 0.3)
-    return finish(room(mix((first, 1.0, 0), (second, 0.5, 0.42 + 0.1 * v), (carry(groan), 0.35, 0.5)), 2.2, 0.3), 2.4, 0.6)
+    return finish(room(mix((first, 1.0, 0), (second, 0.5, 0.42 + 0.1 * v), (carry(groan), 0.35, 0.5)), 2.6, 0.28, 35, 2000), 2.0, 0.8)
+
+
+# ---------------------------------------------------------------- the ship
+
+def loop(x, seconds):
+    """Fold the end back over the start, so it runs on with no seam."""
+    n, lap = int(seconds * SR), len(x) - int(seconds * SR)
+    fade = np.sin(np.linspace(0, np.pi / 2, lap))
+    out = x[:n].copy()
+    out[:lap] = x[:lap] * fade + x[n : n + lap] * fade[::-1]
+    return out
+
+
+def engine(_):
+    """The drive, felt through the hull: pressure and slow turbulence, no note
+    in it to get tired of."""
+    secs = 13.5
+    t = t_of(secs)
+    low = band(noise(secs), 28, 85, 3.0)
+    mid = band(noise(secs), 90, 260, 2.0)
+    air = band(noise(secs), 400, 1400, 1.5)
+    slow = band(noise(secs), None, 1.6, 2.0)
+    slow = 1 + 0.35 * slow / np.max(np.abs(slow))
+    norm = lambda x: x / np.sqrt(np.mean(x ** 2))
+    x = (norm(low) + 0.4 * norm(mid) + 0.07 * norm(air)) * slow
+    x = loop(np.tanh(x * 0.55), 12.0)
+    return x / np.max(np.abs(x)) * 0.85
+
+
+def warp(v):
+    """The drive letting go: the slam, then space closing behind you. It fires
+    as the ship jumps, so nothing leads up to it."""
+    slam = blast(3.2, 30 - 2 * v, 0.7, 0.5, 1800, 60)
+    slam /= np.max(np.abs(slam))
+    t = t_of(3.4)
+    wake = closing(band(noise(3.4), 50, None), 1500, 90, 0.8) * np.exp(-t / 1.0)
+    wake /= np.max(np.abs(wake))
+    hum = np.sin(2 * np.pi * np.cumsum(34 + 40 * np.exp(-t / 0.5)) / SR) * np.exp(-t / 0.9)
+    return finish(room(mix((slam, 1.0, 0), (wake, 0.5, 0.03), (hum, 0.5, 0)), 2.6, 0.25, 35, 1800), 1.8, 0.8)
+
+
+def launch(_):
+    """Clamps off and the drive catching."""
+    clamp = clunk(0)
+    surge = band(noise(3.0), 32, 300) * np.minimum(t_of(3.0) / 0.5, 1) * np.exp(-t_of(3.0) / 1.1)
+    surge /= np.max(np.abs(surge))
+    return finish(room(mix((clamp, 0.7, 0), (surge, 0.9, 0.25), (weight(36, 0.6), 0.7, 0.3)), 1.6, 0.2, 40, 1500), 1.7, 0.6)
+
+
+def clunk(v):
+    """Something massive seating against something massive."""
+    slab = field("deep_boom_cannon", 0.0, 0.7, 1.05 - 0.1 * v) * decay(0.7, 0.14)
+    plate = struck(0.5, [(74, 1.0), (127, 0.6), (211, 0.35), (347, 0.15)], 0.12, 0.03)
+    seat = band(noise(0.08), 200, 1500) * decay(0.08, 0.015)
+    return finish(room(mix((weight(48, 0.12), 0.9, 0), (slab, 0.6, 0), (plate, 0.4, 0), (seat, 0.3, 0), (seat, 0.18, 0.13)), 1.1, 0.25, 50, 1400), 1.6, 0.2)
+
+
+def alarm(_):
+    """A klaxon two decks away, not in your ear."""
+    secs = 2.4
+    t = t_of(secs)
+    on = np.clip(np.sin(2 * np.pi * t / 1.2) * 6, 0, 1)
+    f = 196 + 26 * np.clip((t % 1.2) / 0.12, 0, 1)
+    ph = 2 * np.pi * np.cumsum(f) / SR
+    horn = sum(np.sin(k * ph) / k for k in (1, 2, 3, 4, 5)) * on
+    wet = room(band(horn, 120, 1300), 0.6, 0.35, 120, 1500)
+    out = wet[: len(t)].copy()
+    out[: len(wet) - len(t)] += wet[len(t):]  # its echo runs on into the next pass
+    return out / np.max(np.abs(out)) * 0.8
+
+
+def key(v):
+    """A switch on a console: a small dull click."""
+    tap = band(noise(0.03), 500, 2600) * decay(0.03, 0.004)
+    body = np.sin(2 * np.pi * (170 + 20 * v) * t_of(0.06)) * decay(0.06, 0.014)
+    return finish(mix((tap, 0.5, 0), (body, 0.9, 0), (tap, 0.2, 0.028)), 1.2, 0.01, 0.7)
+
+
+def tone(notes, gap, tau, dirt=0.0):
+    """A console's voice: low, round, soon over."""
+    layers = []
+    for i, f in enumerate(notes):
+        t = t_of(tau * 5)
+        n = (np.sin(2 * np.pi * f * t) + 0.3 * np.sin(4 * np.pi * f * t) + dirt * np.sin(6 * np.pi * f * t)) * decay(tau * 5, tau, 0.006)
+        layers.append((n, 1.0, i * gap))
+    return finish(room(band(mix(*layers), 90, 1800), 0.5, 0.18, 150, 1500), 1.1, 0.05, 0.7)
 
 
 # ---------------------------------------------------------------- build
 
 SOUNDS = [
-    ("weapons/gun_light", gun_light, 3),
     ("weapons/cannon", cannon, 3),
-    ("weapons/gun_big", gun_big, 2),
+    *[(f"weapons/gun_{b}_{l}", lambda v, b=b, l=l: gun(b, l, v), 2) for b in BORES for l in LOADS],
     ("weapons/railgun", railgun, 2),
     ("weapons/coilgun", coilgun, 2),
     ("weapons/gatling", gatling, 3),
@@ -331,7 +481,18 @@ SOUNDS = [
     ("weapons/missile", missile, 2),
     ("weapons/missile_heavy", lambda v: missile(v, heavy=True), 2),
     ("weapons/cluster", cluster, 2),
+    ("ship/engine_loop", engine, 1),
+    ("ship/warp", warp, 2),
+    ("ship/launch", launch, 1),
+    ("ship/clunk", clunk, 2),
+    ("ship/alarm_loop", alarm, 1),
+    ("interface/key", key, 3),
+    ("interface/info", lambda v: tone([330], 0, 0.07), 1),
+    ("interface/good", lambda v: tone([294, 392], 0.09, 0.08), 1),
+    ("interface/warning", lambda v: tone([247, 247], 0.13, 0.06, 0.25), 1),
+    ("interface/danger", lambda v: tone([185, 156], 0.14, 0.1, 0.4), 1),
     ("impacts/hull_hit", hull_hit, 4),
+    ("impacts/hull_hit_heavy", hull_hit_heavy, 3),
     ("impacts/blast_small", explosion_small, 3),
     ("impacts/blast_medium", explosion_medium, 2),
     ("impacts/blast_large", explosion_large, 2),

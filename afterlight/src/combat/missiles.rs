@@ -341,6 +341,7 @@ pub fn fire_missiles_system(
             position: weapon_pos,
             from_player: true,
             gauge_mm: None,
+            load: None,
         });
 
         let launch = MissileLaunch {
@@ -674,35 +675,6 @@ pub fn spawn_missile_trails(
             trail.ignited = true;
             spawn_muzzle_flash(&mut commands, &fx, nozzle, -heading, 30.0, Color::srgb(1.0, 0.86, 0.55));
             spawn_impact_sparks(&mut commands, &fx, nozzle, -heading, 0.45, 10);
-        }
-
-        // === FLAME: only while the motor is actually burning. ===
-        if missile.burn_fuel > 0.0 {
-            trail.flame -= dt;
-            if trail.flame <= 0.0 {
-                trail.flame = 0.018;
-                let spread = Vec2::from_angle((rand::random::<f32>() - 0.5) * 0.5).rotate(-heading);
-                let life = 0.12 + rand::random::<f32>() * 0.14;
-                let hot = rand::random::<f32>() < 0.4;
-                commands.spawn((
-                    Sprite {
-                        image: fx.flame(),
-                        color: if hot {
-                            Color::srgba(1.0, 0.95, 0.75, 1.0)
-                        } else {
-                            Color::srgba(1.0, 0.55, 0.15, 0.95)
-                        },
-                        // Up from 7/10 for the same reason as the trail smoke:
-                        // a soft flame's low-alpha rim reads as void, so the
-                        // plume would otherwise have shrunk when it gained a
-                        // texture.
-                        custom_size: Some(Vec2::splat(if hot { 13.0 } else { 19.0 })),
-                        ..default()
-                    },
-                    Transform::from_xyz(nozzle.x, nozzle.y, 0.55),
-                    Particle::wisp(spread * (200.0 + rand::random::<f32>() * 180.0), life, 1.0, true),
-                ));
-            }
         }
 
         // === SMOKE: hangs in place and marks the path. ===

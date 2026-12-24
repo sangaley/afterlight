@@ -26,7 +26,12 @@ Note: Freesound files are the 128kbps HQ previews. If a sound becomes prominent
 in-game, download the original WAV from the linked page (requires free account).
 
 ## Made for this game — no attribution needed
-tools/audio/build_sfx.py builds these: weapons/{gun_light,cannon,gun_big,railgun,coilgun,gatling,laser_beam,plasma,ion,emp,
-missile,missile_heavy,cluster}_*.ogg and impacts/{hull_hit,blast_small,blast_medium,blast_large}_*.ogg.
-The cannon and big gun layer "Sci fi cannon shot" (doudar41, CC0); the blasts layer rubberduck's explosion_1-2,
-"Deep Boom" (Za-Games) and "Aftermath" (BaDoink), all CC0. The rest is synthesized.
+tools/audio/build_sfx.py builds these: weapons/{gun_*,cannon,railgun,coilgun,gatling,laser_beam,plasma,ion,emp,
+missile,missile_heavy,cluster}_*.ogg and impacts/{hull_hit,hull_hit_heavy,blast_small,blast_medium,blast_large}_*.ogg, and all of ship/ and interface/,
+part synthesized, part layered from CC0 recordings: rubberduck's explosion_1-2, "Deep Boom" and "Aftermath" above, and,
+in tools/audio/recordings (Freesound, all CC0):
+- deep_boom_cannon: "Deep Boom Heavy Cannon Fire" by el_boss (freesound.org/s/853281)
+- cannon: "cannon.mp3" by Kneeling (freesound.org/s/448002)
+- tank_shots: "Tank Shots" by qubodup (freesound.org/s/239135)
+- large_cannon: "Large Cannon Fire" by raphavpires (freesound.org/s/867030)
+- tank_explosion: "Tank Explosion" by unfa (freesound.org/s/231765)
