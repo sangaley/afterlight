@@ -1083,9 +1083,14 @@ pub fn deliver_cargo(
         }
         if inventory.items.get(&item).copied().unwrap_or(0) < count {
             notes.write(crate::events::ShowNotification {
-                message: format!("{}: the cargo isn't aboard any more.", job.title),
-                notification_type: crate::events::NotificationType::Warning,
-                duration: 4.0,
+                message: format!(
+                    "{}: they wanted {}, and you have {}. The job is lost.",
+                    job.title,
+                    cargo_count(item, count),
+                    inventory.items.get(&item).copied().unwrap_or(0)
+                ),
+                notification_type: crate::events::NotificationType::Danger,
+                duration: 8.0,
             });
             settle(job, false, &mut contacts, &mut standing, &mut currency, &mut galaxy, &mut war, &mut notes);
             continue;
@@ -1482,15 +1487,53 @@ mod tests {
 }
 
 /// What the trade menu holds back from sale: the cargo jobs in hand sealed.
-pub fn note_sealed_cargo(jobs: Res<Jobs>, mut market: ResMut<crate::resources::MarketEvents>) {
-    if jobs.is_changed() {
-        market.sealed = jobs.sealed();
+/// And what the ship may not use up (Inventory::spare); a load replaces the
+/// hold, so it's written again whenever either changes.
+pub fn note_sealed_cargo(
+    jobs: Res<Jobs>,
+    mut market: ResMut<crate::resources::MarketEvents>,
+    mut inventory: ResMut<crate::resources::Inventory>,
+) {
+    if !jobs.is_changed() && !inventory.is_changed() {
+        return;
+    }
+    let sealed = jobs.sealed();
+    if market.sealed != sealed {
+        market.sealed = sealed.clone();
+    }
+    if inventory.sealed != sealed {
+        inventory.sealed = sealed;
     }
 }
 
 #[cfg(test)]
 mod sealed_tests {
     use super::*;
+
+    /// The hold knows what is sealed, and still does after a load has put a
+    /// new one in its place; the crew's patches leave it alone.
+    #[test]
+    fn the_hold_keeps_a_job_s_cargo_through_a_load() {
+        use crate::resources::{Inventory, MarketEvents};
+        let mut app = App::new();
+        let mut jobs = Jobs::default();
+        jobs.list.push(Job {
+            id: 0, giver: "x".into(), faction: AiShipType::FreeHaulersCompact, title: String::new(), brief: String::new(), reward: 0,
+            kind: JobKind::Delivery { to_system: 3, item: ItemType::ScrapMetal, count: 3 }, status: JobStatus::Active, story: None,
+        });
+        let hold = || {
+            let mut inv = Inventory::default();
+            inv.add_item(ItemType::ScrapMetal, 4);
+            inv
+        };
+        app.insert_resource(jobs).insert_resource(hold()).init_resource::<MarketEvents>().add_systems(Update, note_sealed_cargo);
+        app.update();
+        assert_eq!(app.world().resource::<Inventory>().spare(ItemType::ScrapMetal), 1);
+        app.update();
+        app.insert_resource(hold());
+        app.update();
+        assert_eq!(app.world().resource::<Inventory>().spare(ItemType::ScrapMetal), 1, "a load unsealed the cargo");
+    }
 
     #[test]
     fn a_delivery_s_cargo_is_sealed_and_a_finished_one_s_isn_t() {

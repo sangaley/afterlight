@@ -686,6 +686,10 @@ pub struct Inventory {
     pub items: HashMap<ItemType, u32>,
     pub max_capacity: f32,
     pub current_weight: f32,
+    /// How much of it is sealed for a job in hand (diplomacy::jobs keeps it
+    /// up to date): aboard, but not the ship's to use.
+    #[serde(skip)]
+    pub sealed: HashMap<ItemType, u32>,
 }
 
 impl Default for Inventory {
@@ -694,11 +698,27 @@ impl Default for Inventory {
             items: HashMap::new(),
             max_capacity: 100.0,
             current_weight: 0.0,
+            sealed: HashMap::new(),
         }
     }
 }
 
 impl Inventory {
+    /// How many of `item` the ship may use up: all of them but what a job
+    /// has sealed. Everything that spends cargo goes by this and
+    /// `take_spare`. The repair crews once took a delivery's scrap for
+    /// patches, and the job failed at the other end.
+    pub fn spare(&self, item: ItemType) -> u32 {
+        let held = self.items.get(&item).copied().unwrap_or(0);
+        held.saturating_sub(self.sealed.get(&item).copied().unwrap_or(0))
+    }
+
+    /// Use up `count` of `item`, never out of sealed cargo. False, and
+    /// nothing taken, when there isn't that much to spare.
+    pub fn take_spare(&mut self, item: ItemType, count: u32) -> bool {
+        self.spare(item) >= count && self.remove_item(item, count)
+    }
+
     pub fn add_item(&mut self, item: ItemType, count: u32) -> bool {
         let added_weight = item.weight() * count as f32;
         if self.max_capacity > 0.0 && self.current_weight + added_weight > self.max_capacity {
@@ -2016,12 +2036,29 @@ mod tests {
         assert!(config.base_ship_speed > 0.0);
     }
 
+    /// Cargo sealed for a job is aboard, but nothing may use it up.
+    #[test]
+    fn sealed_cargo_is_not_spare() {
+        let mut inv = Inventory::default();
+        inv.add_item(ItemType::ScrapMetal, 5);
+        inv.sealed.insert(ItemType::ScrapMetal, 3);
+        assert_eq!(inv.spare(ItemType::ScrapMetal), 2);
+        assert!(!inv.take_spare(ItemType::ScrapMetal, 3), "took sealed cargo");
+        assert_eq!(inv.items[&ItemType::ScrapMetal], 5);
+        assert!(inv.take_spare(ItemType::ScrapMetal, 2));
+        assert!(!inv.take_spare(ItemType::ScrapMetal, 1));
+        // The delivery itself takes what was sealed.
+        assert!(inv.remove_item(ItemType::ScrapMetal, 3));
+        assert_eq!(inv.spare(ItemType::ScrapMetal), 0);
+    }
+
     #[test]
     fn inventory_add_and_remove_items() {
         let mut inv = Inventory {
             items: HashMap::new(),
             max_capacity: 100.0,
             current_weight: 0.0,
+            sealed: HashMap::new(),
         };
 
         // Add items
@@ -2043,6 +2080,7 @@ mod tests {
             items: HashMap::new(),
             max_capacity: 10.0,
             current_weight: 0.0,
+            sealed: HashMap::new(),
         };
 
         // ScrapMetal weighs 5.0 each, so 2 fit but 3 don't

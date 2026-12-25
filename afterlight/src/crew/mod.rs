@@ -1085,7 +1085,7 @@ impl RepairScrapPool {
         let mut remaining = want;
         while remaining > 0.0 {
             if self.hp_credit <= 0.0 {
-                if !inventory.remove_item(ItemType::ScrapMetal, 1) {
+                if !inventory.take_spare(ItemType::ScrapMetal, 1) {
                     break;
                 }
                 self.hp_credit += HP_PER_SCRAP;
@@ -2348,5 +2348,21 @@ mod facility_scope_tests {
         app.update();
         assert_eq!(morale(&app, mine), 30.0);
         assert_eq!(morale(&app, other), 10.0, "our rec room lifted a third ship's crew");
+    }
+}
+
+#[cfg(test)]
+mod patch_scrap_tests {
+    use super::*;
+
+    /// Patching a hurt hull stalls rather than eat a job's cargo.
+    #[test]
+    fn patches_leave_a_job_s_scrap_alone() {
+        let mut hold = Inventory::default();
+        hold.add_item(ItemType::ScrapMetal, 4);
+        hold.sealed.insert(ItemType::ScrapMetal, 3);
+        let mut pool = RepairScrapPool::default();
+        assert_eq!(pool.draw(1_000.0, &mut hold), HP_PER_SCRAP, "more than the one spare piece was used");
+        assert_eq!(hold.items[&ItemType::ScrapMetal], 3);
     }
 }

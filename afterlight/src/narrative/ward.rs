@@ -78,6 +78,8 @@ pub fn draw(blocks: usize, depth: u32, minutes_inside: f32) -> f32 {
 pub struct WardState {
     /// A working ward is aboard.
     pub aboard: bool,
+    /// A ward is aboard but isn't working, and why.
+    pub idle: Option<IdleWard>,
     /// Seconds spent in the dark this time.
     pub inside: f32,
     /// Seconds the ward has been failing.
@@ -86,6 +88,23 @@ pub struct WardState {
     pub need: f32,
     stage: u8,
     jolt_timer: f32,
+}
+
+/// Why a ward that's aboard does nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleWard {
+    Off,
+    Broken,
+}
+
+/// What the drive says it is missing. "It needs a Dark Ward aboard" with one
+/// built and switched off sent a player looking for another ward.
+pub fn missing(ward: Option<&WardState>) -> &'static str {
+    match ward.and_then(|w| w.idle) {
+        Some(IdleWard::Off) => "The Dark Ward aboard is switched off: pause [Esc], open the modules [P] and turn it on.",
+        Some(IdleWard::Broken) => "The Dark Ward aboard is broken: repair it first.",
+        None => "It needs a Dark Ward aboard.",
+    }
 }
 
 /// Whether the warp drive will take you to `target`: anywhere standing, or
@@ -122,6 +141,20 @@ fn run_ward(
         .filter(|(m, p)| p.parent() == ship && m.module_type == ModuleType::DarkWard && m.is_active && m.health > 0.0)
         .count();
     state.aboard = wards > 0;
+    state.idle = if wards > 0 {
+        None
+    } else {
+        // One that only needs switching on, before one that needs mending.
+        let mut idle = None;
+        for (m, _) in modules.iter().filter(|(m, p)| p.parent() == ship && m.module_type == ModuleType::DarkWard) {
+            if m.health > 0.0 {
+                idle = Some(IdleWard::Off);
+                break;
+            }
+            idle = Some(IdleWard::Broken);
+        }
+        idle
+    };
 
     if !in_dark {
         state.inside = 0.0;
@@ -374,6 +407,47 @@ mod tests {
     #[test]
     fn the_demo_throws_you_back() {
         assert!(is_demo(), "the demo build would let the dark end a run");
+    }
+
+    /// A ward that's aboard and off, or broken, is told apart from none.
+    #[test]
+    fn the_drive_says_what_is_wrong_with_the_ward() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<GalaxyMap>()
+            .init_resource::<SystemStreamingManager>()
+            .init_resource::<crate::resources::PowerState>()
+            .init_resource::<WardState>()
+            .init_resource::<super::super::interference::Interference>()
+            .add_message::<crate::events::ShowNotification>()
+            .add_systems(Update, run_ward);
+        let ship = app.world_mut().spawn(Ship).id();
+        let mut say = |app: &mut App| {
+            app.update();
+            missing(Some(app.world().resource::<WardState>()))
+        };
+        assert!(say(&mut app).contains("needs a Dark Ward"));
+        let ward = app
+            .world_mut()
+            .spawn((
+                Module {
+                    module_type: ModuleType::DarkWard, health: 80.0, max_health: 80.0, power_consumption: IDLE_DRAW, power_generation: 0.0,
+                    is_active: false, grid_position: IVec2::ZERO, size: IVec2::ONE, rotation: crate::components::Rotation::East,
+                },
+                ChildOf(ship),
+            ))
+            .id();
+        assert!(say(&mut app).contains("switched off"));
+        app.world_mut().get_mut::<Module>(ward).unwrap().health = 0.0;
+        assert!(say(&mut app).contains("broken"));
+        {
+            let mut m = app.world_mut().get_mut::<Module>(ward).unwrap();
+            m.health = 80.0;
+            m.is_active = true;
+        }
+        say(&mut app);
+        assert!(app.world().resource::<WardState>().aboard);
+        assert_eq!(app.world().resource::<WardState>().idle, None);
     }
 
     /// The warp drive takes you into the dark only with a ward.

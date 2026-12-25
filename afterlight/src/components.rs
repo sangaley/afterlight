@@ -2548,7 +2548,17 @@ pub struct ModulePanelOverlay;
 
 /// Per-row in module panel, stores the module entity
 #[derive(Component)]
-pub struct ModuleListItem(pub Entity);
+pub struct ModuleListItem {
+    pub module: Entity,
+    /// Which row of the list this is, from the top, and which group it's in:
+    /// what the selection counts by.
+    pub row: usize,
+    pub group: usize,
+}
+
+/// The part of the module panel that scrolls.
+#[derive(Component)]
+pub struct ModuleListScroll;
 
 /// Selected index on the module panel root
 #[derive(Component)]

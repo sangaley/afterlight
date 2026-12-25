@@ -123,7 +123,7 @@ pub fn warp_input_system(
                     let unheard = sys.is_some_and(|s| s.heard.taken_at.is_none());
                     let message = match sys {
                         Some(s) if unheard => format!("The drive won't take you. Something is wrong at {}.", s.name),
-                        _ => "The warp drive won't jump into the dark. It needs a Dark Ward aboard.".to_string(),
+                        _ => format!("The warp drive won't jump into the dark. {}", crate::narrative::ward::missing(ward.as_deref())),
                     };
                     if unheard {
                         if let Some(mut heard) = overheard {
@@ -143,7 +143,7 @@ pub fn warp_input_system(
             // space: the same rule (narrative::site).
             if !crate::narrative::site::may_jump(site.as_ref().and_then(|s| s.0), target, ward.as_ref().is_some_and(|w| w.aboard)) {
                 notifications.write(ShowNotification {
-                    message: "The warp drive won't jump into the tear. It needs a Dark Ward aboard.".to_string(),
+                    message: format!("The warp drive won't jump into the tear. {}", crate::narrative::ward::missing(ward.as_deref())),
                     notification_type: NotificationType::Warning,
                     duration: 5.0,
                 });

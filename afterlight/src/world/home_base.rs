@@ -164,6 +164,12 @@ impl StationSite {
     pub fn dock_range(&self) -> f32 {
         self.radius() + DOCK_MARGIN
     }
+
+    /// Whether `pos` could be one of this station's berths: anywhere
+    /// alongside it, out to its furthest arm.
+    pub fn berths_reach(&self, pos: Vec2) -> bool {
+        pos.distance(self.pos) < station_extent(self.index) + DOCK_MARGIN * 2.0
+    }
 }
 
 /// Global station index for a (system, slot) pair. Haven is 0.
@@ -285,6 +291,12 @@ pub struct SystemStations {
     /// the loaded system's -- nothing docks at, lists or points to them yet.
     pub incoming_id: Option<u32>,
     pub incoming: Vec<StationSite>,
+    /// The station the ship is moored at (kept by docking::note_mooring): in
+    /// reach from whichever berth it called you to. A berth on the far side
+    /// of a spread-out station is further from its middle than you can dock
+    /// from, and there its shop, boards and even docking itself found no
+    /// station.
+    pub moored: Option<usize>,
 }
 
 impl SystemStations {
@@ -308,6 +320,9 @@ impl SystemStations {
     }
 
     pub fn nearest_in_range(&self, pos: Vec2) -> Option<&StationSite> {
+        if let Some(moored) = self.sites.iter().find(|s| Some(s.index) == self.moored && s.berths_reach(pos)) {
+            return Some(moored);
+        }
         self.sites
             .iter()
             .filter(|s| pos.distance(s.pos) < s.dock_range())
@@ -596,6 +611,22 @@ pub fn park_at_station(
 /// the owner's paint and lights, hub shape, order and sections, and only
 /// the owner's and its friends' ships moored. Nobody's: a free port, built
 /// as Haven is.
+fn station_layout_seed(index: usize, seed: u64) -> u64 {
+    seed ^ (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// A system station as it is built for `owner` in the galaxy `seed`: its
+/// arms, what's moored on them and which berths are empty.
+fn station_live(site: &StationSite, owner: Option<crate::ai_ship::components::AiShipType>, seed: u64) -> super::raft_life::RaftLive {
+    let look = super::station_style::look(owner);
+    let pool = super::raft::pool_for(owner);
+    let r = site.radius();
+    let hub = ((r / super::raft::CELL) * 0.3).clamp(45.0, 85.0) as i32;
+    let layout_seed = station_layout_seed(site.index, seed);
+    let plan = super::raft::plan_for(layout_seed, station_ships(site.index), &look, hub, r / super::raft::CELL, &pool);
+    super::raft_life::RaftLive::for_owner(plan, layout_seed, None, look.theme, pool, false)
+}
+
 fn spawn_faction_station(
     commands: &mut Commands,
     site: &StationSite,
@@ -605,12 +636,8 @@ fn spawn_faction_station(
     bakes: &mut super::raft_art::RaftBakes,
 ) {
     let look = super::station_style::look(owner);
-    let pool = super::raft::pool_for(owner);
-    let r = site.radius();
-    let hub = ((r / super::raft::CELL) * 0.3).clamp(45.0, 85.0) as i32;
-    let layout_seed = seed ^ (site.index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let plan = super::raft::plan_for(layout_seed, station_ships(site.index), &look, hub, r / super::raft::CELL, &pool);
-    let live = super::raft_life::RaftLive::for_owner(plan, layout_seed, None, look.theme, pool, false);
+    let layout_seed = station_layout_seed(site.index, seed);
+    let live = station_live(site, owner, seed);
     let plan = live.plan.clone();
     let root = commands
         .spawn((
@@ -926,7 +953,11 @@ pub fn station_docking(
     let Ok((ship_entity, mut transform, mut velocity, mut physics, collider)) = ship_query.single_mut() else { return };
     let ship_pos = transform.translation.truncate();
 
-    let Some(site) = stations.nearest_in_range(ship_pos) else {
+    // Flown in to a berth: that station, however far out the berth is. Found
+    // by range alone, a berth on a station's far side was out of its reach
+    // and the ship sat parked there, never docked.
+    let brought_in = docking.arrived.take().and_then(|index| stations.sites.iter().find(|s| s.index == index));
+    let Some(site) = brought_in.or_else(|| stations.nearest_in_range(ship_pos)) else {
         // Re-arm the prompt only once the ship is properly clear of the
         // station it named. Re-arming at the dock radius itself repeated
         // "press F to dock" every time a ship hovering nearby dipped across
@@ -957,7 +988,7 @@ pub fn station_docking(
     // salvage detail out on the hull, or a wreck closer than this station,
     // takes it first - docking would otherwise strand them.
     // Brought in by the docking sequence: finish docking.
-    let arrived = docking.arrived.take() == Some(site.index);
+    let arrived = brought_in.is_some();
     if arrived || press.claim() {
         // Clear of the structure whatever the ship's size: the collider's
         // far edge from the root, or the starter's if it has none yet.
@@ -991,6 +1022,7 @@ pub fn station_docking(
         {
             return;
         }
+        docking.moored_at = Some(site.index);
         let berth = site.pos + berth.park;
         transform.translation.x = berth.x;
         transform.translation.y = berth.y;
@@ -1167,5 +1199,82 @@ mod station_size_tests {
         };
         assert_eq!(stations.local_range(Vec2::new(HAVEN_RADIUS + 500.0, 0.0)), Some(500.0));
         assert_eq!(stations.local_range(Vec2::new(100.0, 0.0)), Some(0.0));
+    }
+}
+
+#[cfg(test)]
+mod far_berth_tests {
+    use super::*;
+    use crate::world::docking::{note_mooring, Docking};
+    use bevy::state::app::StatesPlugin;
+
+    /// The berths every system station of two galaxies would call a ship to,
+    /// small ships and big ones: how far out each is.
+    fn called_berths() -> Vec<(StationSite, crate::world::berths::Berth)> {
+        let mut out = Vec::new();
+        // The second is the galaxy a ship was left sitting at Ashfall in.
+        for seed in [42, 6998072281174218748] {
+            let galaxy = crate::celestial::galaxy::generate_galaxy_map(seed);
+            for def in &galaxy.systems {
+                for site in station_sites(def).into_iter().filter(|s| s.index != 0) {
+                    let live = station_live(&site, def.faction, seed);
+                    for (long, wide) in [(1_200.0, 700.0), (3_000.0, 1_500.0), (5_500.0, 2_500.0)] {
+                        let ship = crate::world::berths::Footprint { half: Vec2::new(long, wide) * 0.5, offset: Vec2::ZERO };
+                        out.extend(crate::world::berths::free_berths(&live, &ship).into_iter().map(|b| (site.clone(), b)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Some of them are further from the station's middle than you can dock
+    /// from, which is what left a ship parked and never docked; all of them
+    /// are within what counts as alongside it.
+    #[test]
+    fn every_berth_a_station_calls_is_its_own() {
+        let berths = called_berths();
+        let far = berths.iter().filter(|(s, b)| b.park.length() > s.dock_range()).count();
+        println!("{far} of {} berths are past docking range", berths.len());
+        assert!(berths.len() > 100, "only {} berths: the test proves nothing", berths.len());
+        assert!(far > 0, "every berth is in docking range now: berths_reach has nothing to do");
+        for (site, berth) in &berths {
+            assert!(site.berths_reach(site.pos + berth.park), "{}: a berth {:.0} out, past {:.0}", site.name, berth.park.length(), station_extent(site.index) + DOCK_MARGIN * 2.0);
+        }
+    }
+
+    /// Brought in to the furthest of them, the ship docks, and the station's
+    /// shop and boards still count it as here.
+    #[test]
+    fn a_ship_brought_in_to_a_far_berth_docks_there() {
+        let past = |(s, b): &(StationSite, crate::world::berths::Berth)| b.park.length() - s.dock_range();
+        let (site, berth) = called_berths().into_iter().max_by(|a, b| past(a).total_cmp(&past(b))).unwrap();
+        let (index, far) = (site.index, berth.park);
+        assert!(far.length() > site.dock_range());
+        let at = site.pos + far;
+
+        let mut app = App::new();
+        app.add_plugins(StatesPlugin);
+        app.insert_state(GameState::Exploring);
+        app.init_resource::<crate::resources::InteractPress>()
+            .insert_resource(SystemStations { system_id: Some(0), sites: vec![site], ..default() })
+            .init_resource::<OxygenState>()
+            .init_resource::<FuelState>()
+            .init_resource::<crate::ui::menu_buttons::GameSettings>()
+            .insert_resource(Docking { arrived: Some(index), berth: Some((Entity::PLACEHOLDER, berth)), ..default() })
+            .add_message::<ShowNotification>()
+            .add_systems(PreUpdate, note_mooring)
+            .add_systems(Update, station_docking);
+        app.world_mut().spawn((Ship, Transform::from_translation(at.extend(0.0)), Velocity(Vec2::ZERO), ShipPhysics::default()));
+        app.update();
+        app.update();
+        assert_eq!(*app.world().resource::<State<GameState>>().get(), GameState::StationDocked, "parked at its berth, never docked");
+        let stations = app.world().resource::<SystemStations>();
+        assert_eq!(stations.nearest_index(at), Some(index), "docked, and its shop is out of range");
+
+        // Cast off: out of range again, as anyone else that far out.
+        app.world_mut().resource_mut::<Docking>().moored_at = None;
+        app.update();
+        assert_eq!(app.world().resource::<SystemStations>().nearest_index(at), None);
     }
 }

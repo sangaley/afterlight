@@ -342,6 +342,19 @@ fn in_docking_reach(core: &Transform, anchor: &StationAnchor, ship: Vec2) -> boo
     core.translation.truncate().distance(ship) < anchor.extent + DOCK_MARGIN
 }
 
+/// What a faction's starport is called: over its capital world (`capital`,
+/// that system's name) it is the High Command.
+pub fn starport_name(faction: AiShipType, capital: Option<&str>) -> String {
+    match capital {
+        Some(system) => format!(
+            "{} High Command, {}",
+            faction_display_name(faction),
+            crate::celestial::capital_worlds::capital_world_name(system)
+        ),
+        None => format!("{} {}", faction_display_name(faction), station_plan(faction).map_or("station", |p| p.name)),
+    }
+}
+
 /// F near a faction station: dock on your standing's terms, or be refused.
 /// The terms a faction starport gave you, held until a flown approach brings
 /// you to its berth (world::docking).
@@ -402,14 +415,7 @@ fn faction_station_docking(
         .loaded_system
         .and_then(|id| galaxy.systems.iter().find(|s| s.id == id))
         .filter(|s| s.capital && s.faction == Some(faction));
-    let name = match capital {
-        Some(sys) => format!(
-            "{} High Command, {}",
-            faction_display_name(faction),
-            crate::celestial::capital_worlds::capital_world_name(&sys.name)
-        ),
-        None => format!("{} {}", faction_display_name(faction), station_plan(faction).map_or("station", |p| p.name)),
-    };
+    let name = starport_name(faction, capital.map(|sys| sys.name.as_str()));
     let tier = standing.tier(faction);
     let (lean_buy, lean_sell) = price_lean(faction);
     // Near the dark everything costs more and fetches less (narrative::front).

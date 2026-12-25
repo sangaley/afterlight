@@ -924,7 +924,9 @@ pub fn note_moored(
     }
     let Ok((tf, collider)) = ship.single() else { return };
     let at = tf.translation.truncate();
-    let Some(site) = stations.nearest_in_range(at) else { return };
+    // Loaded in a berth on the far side of a station, out past its docking
+    // range: still that station's.
+    let Some(site) = stations.nearest_in_range(at).or_else(|| stations.closest(at).filter(|s| s.berths_reach(at))) else { return };
     docking.moored_at = Some(site.index);
     // Opened docked (a load, a new game): which berth it's in, so it's held.
     if docking.berth.is_none() {
@@ -934,6 +936,13 @@ pub fn note_moored(
         docking.berth = raft_at(rafts.iter(), site.pos).and_then(|(e, live)| Some((e, super::berths::berth_at(live, &footprint, east, at - site.pos)?)));        if let Some((_, b)) = &docking.berth {
             info!("DOCK moored at {}: {}", site.name, b.called());
         }
+    }
+}
+
+/// The station list knows where the ship is moored (SystemStations::moored).
+pub fn note_mooring(docking: Res<Docking>, mut stations: ResMut<SystemStations>) {
+    if stations.moored != docking.moored_at {
+        stations.moored = docking.moored_at;
     }
 }
 
@@ -1000,6 +1009,7 @@ pub struct DockingPlugin;
 impl Plugin for DockingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Docking>()
+            .add_systems(PreUpdate, note_mooring)
             .add_systems(Update, note_moored.run_if(in_state(GameState::StationDocked)))
             .add_systems(OnEnter(GameState::Exploring), begin_cast_off)
             .add_systems(Update, hold_player_berth)

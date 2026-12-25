@@ -194,7 +194,7 @@ fn set_course(
         return;
     };
     let reach = crate::celestial::warp::drive_reach(fuel.drive, &galaxy);
-    let warded = ward.is_some_and(|w| w.aboard);
+    let warded = ward.as_ref().is_some_and(|w| w.aboard);
     match route(&galaxy, streaming.current_galaxy_pos, streaming.loaded_system, dest, reach, warded) {
         Ok(hops) => {
             let to = name_of(&galaxy, *hops.last().unwrap());
@@ -220,7 +220,7 @@ fn set_course(
             info!("COURSE refused: {why:?}");
             let message = match why {
                 NoRoute::Here => "You're already there.".to_string(),
-                NoRoute::NeedsWard => "No course: the way there is through the dark. It needs a Dark Ward aboard.".to_string(),
+                NoRoute::NeedsWard => format!("No course: the way there is through the dark. {}", super::ward::missing(ward.as_deref())),
                 NoRoute::TooFar => "No course: a gap on the way is wider than the drive reaches. Refit the drive at a station [U].".to_string(),
             };
             say(&mut notes, message, NotificationType::Warning);
@@ -307,12 +307,26 @@ pub struct Approach {
 const DROP_WINDOW: f32 = 5.0;
 
 /// Where to dash to, for a starport at `at` reaching `extent`, from `pos`:
-/// just short of docking reach, on your side. None when you're within
+/// `beside_port`, unless you're near it already. None when you're within
 /// `DASH_FROM` of its reach: close enough to fly in (and, a city's reach
 /// being tens of kilometres, measured from its edge, not its middle).
 pub fn dash_point(pos: Vec2, at: Vec2, extent: f32) -> Option<Vec2> {
     let outside = pos.distance(at) - (extent + DOCK_REACH);
-    (outside > DASH_FROM).then(|| at + (pos - at).normalize_or(Vec2::X) * (extent + DASH_SHORT))
+    (outside > DASH_FROM).then(|| beside_port(pos, at, extent))
+}
+
+/// Beside a starport at `at` reaching `extent`, on the side `pos` is: inside
+/// docking reach, clear of its hull.
+pub fn beside_port(pos: Vec2, at: Vec2, extent: f32) -> Vec2 {
+    at + (pos - at).normalize_or(Vec2::X) * (extent + DASH_SHORT)
+}
+
+/// Whether a job in hand wants the starport of system `here`: its cargo is
+/// for that port and no other station there takes it.
+fn work_for_port(jobs: &crate::diplomacy::jobs::Jobs, here: u32) -> bool {
+    jobs.list.iter().any(|j| {
+        j.status == crate::diplomacy::jobs::JobStatus::Active && j.system() == here && super::summit::aim_of(j) == super::summit::Aim::Port
+    })
 }
 
 /// How far past its hull a starport takes F to dock (diplomacy::stations).
@@ -333,9 +347,17 @@ fn approach_the_port(
     mut dash: ResMut<crate::ui::PendingWarpTarget>,
     mut approach: ResMut<Approach>,
     mut notes: MessageWriter<ShowNotification>,
+    jobs: Option<Res<crate::diplomacy::jobs::Jobs>>,
 ) {
     let here = streaming.loaded_system;
-    let post = ports.post.filter(|p| Some(p.0) == here && goal.0.aim == super::summit::Aim::Port && goal.0.system == here);
+    // The goal is this system's starport; or the goal is somewhere else
+    // altogether and you've brought this port's cargo along. (A goal here
+    // that isn't the port comes first.)
+    let wanted = match goal.0.system {
+        Some(id) if Some(id) == here => goal.0.aim == super::summit::Aim::Port,
+        _ => here.is_some_and(|id| jobs.as_ref().is_some_and(|j| work_for_port(j, id))),
+    };
+    let post = ports.post.filter(|p| Some(p.0) == here && wanted);
     // A jump into the system the goal's starport is in comes out in its
     // lane, not by the outpost a hundred kilometres off: the far side of
     // the system cost a third of the tank to dash across, every visit. The
@@ -665,6 +687,46 @@ mod course_tests {
         assert_eq!(vel, Vec2::ZERO);
         let (pos, _) = make(super::super::summit::Aim::Nowhere);
         assert_eq!(pos, Vec2::new(140_000.0, 0.0), "moved for a goal that isn't the starport");
+    }
+
+    /// Following the story somewhere else, with a delivery aboard for this
+    /// system's starport: the jump still comes out by that port. Without the
+    /// job, or with the goal at something else here, it doesn't.
+    #[test]
+    fn a_delivery_brings_you_out_by_the_port_it_is_for() {
+        use crate::components::{Ship, Velocity};
+        use crate::diplomacy::jobs::{Job, JobKind, JobStatus, Jobs};
+        let come_out = |to: Option<u32>, goal_at: u32| {
+            let mut app = App::new();
+            let mut goal = super::super::direction::Goal::default();
+            goal.0.system = Some(goal_at);
+            let mut ports = crate::diplomacy::stations::FactionStations::default();
+            ports.post = Some((4, Vec2::ZERO, 9_000.0));
+            let mut jobs = Jobs::default();
+            if let Some(to_system) = to {
+                jobs.list.push(Job {
+                    id: 0, giver: "x".into(), faction: crate::ai_ship::components::AiShipType::TheSilence, title: String::new(), brief: String::new(), reward: 0,
+                    kind: JobKind::Delivery { to_system, item: crate::resources::ItemType::Crystal, count: 3 }, status: JobStatus::Active, story: None,
+                });
+            }
+            app.insert_resource(goal)
+                .insert_resource(jobs)
+                .insert_resource(SystemStreamingManager { loaded_system: Some(4), ..default() })
+                .insert_resource(ports)
+                .add_message::<crate::celestial::events::WarpJumpCompleted>()
+                .add_message::<ShowNotification>()
+                .init_resource::<crate::ui::PendingWarpTarget>()
+                .init_resource::<Approach>()
+                .add_systems(Update, approach_the_port);
+            let ship = app.world_mut().spawn((Ship, Transform::from_xyz(140_000.0, 0.0, 0.0), Velocity(Vec2::ZERO))).id();
+            app.world_mut().write_message(crate::celestial::events::WarpJumpCompleted { system_id: Some(4) });
+            app.update();
+            app.world().get::<Transform>(ship).unwrap().translation.truncate().length() < 9_000.0 + DOCK_REACH
+        };
+        assert!(come_out(Some(4), 7), "left far from the port the cargo is for");
+        assert!(!come_out(None, 7));
+        assert!(!come_out(Some(5), 7), "that cargo is for somewhere else");
+        assert!(!come_out(Some(4), 4), "taken away from the goal, which is here");
     }
 
     /// Picking another target, or arriving off the route, drops the course.

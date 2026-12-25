@@ -131,7 +131,7 @@ impl Plugin for UiPlugin {
                 Update,
                 (
                     toggle_module_panel,
-                    module_panel_input,
+                    (module_panel_input, module_list_follows).chain(),
                     save_load_input,
                 ).run_if(in_state(GameState::Paused)),
             )
@@ -162,7 +162,7 @@ impl Plugin for UiPlugin {
             .add_systems(OnExit(GameState::StationDocked), despawn_docking_menu)
             .add_systems(
                 Update,
-                (docking_menu_input, highlight_dock_rows)
+                (docking_menu_input.run_if(no_board_open), highlight_dock_rows)
                     .chain()
                     .run_if(in_state(GameState::Docked).or_else(in_state(GameState::StationDocked))),
             )
@@ -2109,7 +2109,11 @@ fn handle_menu_input(
     customization_state: Res<CustomizationState>,
     // Grouped to stay under Bevy's 16-param cap: every board whose own Enter
     // must not also launch the ship.
-    boards: (Res<crate::contracts::MissionBoardOpen>, Res<crate::crew::hiring::HiringBoardOpen>),
+    boards: (
+        ResMut<crate::contracts::MissionBoardOpen>,
+        ResMut<crate::crew::hiring::HiringBoardOpen>,
+        Query<Entity, Or<(With<crate::contracts::ui::MissionBoardPanel>, With<crate::crew::hiring::HiringPanel>)>>,
+    ),
     mut next_state: ResMut<NextState<GameState>>,
     mut pre_pause: ResMut<PrePauseState>,
     mut load_events: MessageWriter<LoadGameRequest>,
@@ -2120,7 +2124,7 @@ fn handle_menu_input(
     overlays: (Query<Entity, With<ModulePanelOverlay>>, Query<Entity, With<DockingOverlay>>),
     floating_windows: Query<(Entity, &windows::framework::FloatingWindow)>,
 ) {
-    let (mission_board_open, hiring_board_open) = boards;
+    let (mut mission_board_open, mut hiring_board_open, board_panels) = boards;
     let (module_panel, services) = overlays;
     // Settings overlay is modal: while it's open, Escape closes it (and nothing
     // else) so it never falls through to resume/close the underlying menu.
@@ -2145,6 +2149,20 @@ fn handle_menu_input(
         if closed_any {
             return;
         }
+    }
+
+    // The job board and the hiring board are drawn over the shop and have the
+    // keys while they're up (no_board_open), so Escape shuts them first.
+    if keyboard.just_pressed(KeyCode::Escape)
+        && matches!(current_state.get(), GameState::StationDocked | GameState::Exploring)
+        && (mission_board_open.0 || hiring_board_open.0)
+    {
+        mission_board_open.0 = false;
+        hiring_board_open.0 = false;
+        for entity in &board_panels {
+            commands.entity(entity).despawn();
+        }
+        return;
     }
 
     // Station services close on Escape like any menu, rather than the press
@@ -2788,6 +2806,7 @@ fn warp_dash_input(
     selection: Res<crate::combat::targeting::selection::TargetSelection>,
     target_pos_query: Query<&GlobalTransform>,
     fuel_state: Res<FuelState>,
+    docking: Option<Res<crate::world::docking::Docking>>,
     mut notifications: MessageWriter<ShowNotification>,
 ) {
     if warp_key_pressed(&keyboard) {
@@ -2807,6 +2826,17 @@ fn warp_dash_input(
             return;
         }
         let ship_pos = transform.translation.truncate();
+
+        // The station has the ship and is flying it (world::docking): a dash
+        // now would be undone the same frame, and its fuel gone.
+        if docking.as_ref().is_some_and(|d| d.busy()) {
+            notifications.write(ShowNotification {
+                message: "No warp dash while the station has the ship - F skips the rest of it.".into(),
+                notification_type: NotificationType::Warning,
+                duration: 3.0,
+            });
+            return;
+        }
 
         // Fall back to whatever's currently targeted (\\ cycles contacts).
         // The dash used to be reachable ONLY by opening the map and clicking,
@@ -2912,9 +2942,21 @@ fn execute_warp_dash(
     bodies: Query<(&GlobalTransform, &crate::ship::collision::Collider), Without<Ship>>,
     mut fuel_state: ResMut<FuelState>,
     mut pending: ResMut<PendingWarpTarget>,
+    docking: Option<Res<crate::world::docking::Docking>>,
     mut notifications: MessageWriter<ShowNotification>,
 ) {
     let Ok((entity, mut transform, mut velocity, charging, ship_collider)) = ship_query.single_mut() else { return };
+    // Called in to a berth while it charged: the dash is off, and costs
+    // nothing.
+    if docking.is_some_and(|d| d.busy()) {
+        commands.entity(entity).remove::<MapWarpCharging>();
+        notifications.write(ShowNotification {
+            message: "Warp dash cancelled: the station has the ship.".into(),
+            notification_type: NotificationType::Info,
+            duration: 3.0,
+        });
+        return;
+    }
     if !charging.charge_timer.is_finished() {
         return;
     }
@@ -3256,6 +3298,10 @@ fn game_over_input(
 // PAUSE MENU
 // ============================================================================
 
+/// What the pause screen is drawn at. The settings sheet is at 200, and the
+/// module list, which opens over the pause screen, goes in between.
+const PAUSE_LAYER: i32 = 150;
+
 fn spawn_pause_menu(
     mut commands: Commands,
     depth_state: Res<DepthState>,
@@ -3322,7 +3368,7 @@ fn spawn_pause_menu(
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
                 ..default()
-            }, BackgroundColor(Color::srgba(0.012, 0.02, 0.05, 0.8)), GlobalZIndex(150)),
+            }, BackgroundColor(Color::srgba(0.012, 0.02, 0.05, 0.8)), GlobalZIndex(PAUSE_LAYER)),
         PauseMenuOverlay,
     )).with_children(|parent| {
         let hull_pct = (hull_state.hull_integrity * 100.0) as i32;
@@ -3501,6 +3547,24 @@ fn save_load_input(
 // MODULE MANAGEMENT PANEL (P key while paused)
 // ============================================================================
 
+/// One row's words: whether it's on, its health and its power.
+fn module_row_text(module: &Module, picked: bool) -> String {
+    let cursor = if picked { "> " } else { "  " };
+    let status = if module.is_active { "[ON] " } else { "[OFF]" };
+    let pwr = if module.power_generation > 0.0 {
+        format!("Pwr:+{:.0}", module.power_generation)
+    } else if module.power_consumption > 0.0 {
+        format!("Pwr:-{:.0}", module.power_consumption)
+    } else {
+        "Pwr:0".to_string()
+    };
+    format!("{cursor}{status} {} - HP:{:.0}/{:.0} {pwr}", module.module_type.name(), module.health, module.max_health)
+}
+
+fn module_row_color(module: &Module) -> Color {
+    if module.is_active { theme::ThemeColors::STATUS_OK } else { theme::ThemeColors::TEXT_MUTED }
+}
+
 /// Toggles the module management panel on/off with P key
 fn toggle_module_panel(
     mut commands: Commands,
@@ -3515,11 +3579,8 @@ fn toggle_module_panel(
         return;
     }
 
-    info!("P pressed - toggling module panel");
-
     // Toggle off if already open
     if let Ok(entity) = existing_panel.single() {
-        info!("Closing module panel");
         commands.entity(entity).despawn();
         return;
     }
@@ -3537,72 +3598,83 @@ fn toggle_module_panel(
                 position_type: PositionType::Absolute,
                 left: Val::Px(10.0),
                 top: Val::Px(60.0),
-                width: Val::Px(400.0),
+                width: Val::Px(460.0),
                 max_height: Val::Percent(80.0),
                 flex_direction: FlexDirection::Column,
                 padding: UiRect::all(Val::Px(10.0)),
                 row_gap: Val::Px(4.0),
                 ..default()
-            }, BackgroundColor(theme::ThemeColors::BG_PANEL), ZIndex(110)),
+            }, BackgroundColor(theme::ThemeColors::BG_PANEL.with_alpha(1.0)), GlobalZIndex(PAUSE_LAYER + 10)),
+        // Over the pause screen, whose shade it used to sit under.
         ModulePanelOverlay,
         ModuleListSelection(0),
-    )).with_children(|parent| {
-        parent.spawn((Text::new("MODULE MANAGEMENT"), TextFont { font_size: FontSize::Px(theme::ThemeFonts::H2), ..default() }, TextColor(theme::ThemeColors::TEXT_TITLE)));
+    )).with_children(|panel| {
+        panel.spawn((Text::new("MODULE MANAGEMENT"), TextFont { font_size: FontSize::Px(theme::ThemeFonts::H2), ..default() }, TextColor(theme::ThemeColors::TEXT_TITLE)));
 
+        // A ship has hundreds of parts: the list scrolls between the title
+        // and the keys, and follows the selection (module_list_follows).
         let mut row_index: usize = 0;
-        for cat in ModuleCategory::ALL {
-            let Some(modules) = by_cat.get(cat) else { continue };
+        panel.spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                min_height: Val::Px(0.0),
+                overflow: Overflow::scroll_y(),
+                ..default()
+            },
+            ScrollPosition::default(),
+            windows::framework::ScrollsOnWheel,
+            ModuleListScroll,
+        )).with_children(|parent| {
+            let mut group = 0;
+            for cat in ModuleCategory::ALL {
+                let Some(modules) = by_cat.get_mut(cat) else { continue };
+                // The same kinds together, whatever order they were built in.
+                modules.sort_by_key(|(_, m)| m.module_type.name());
 
-            // Category header
-            parent.spawn((Text::new(format!("--- {} ---", cat.name())), TextFont { font_size: FontSize::Px(theme::ThemeFonts::H3), ..default() }, TextColor(theme::ThemeColors::ACCENT_YELLOW)));
-
-            for &(entity, module) in modules {
-                let status = if module.is_active { "[ON] " } else { "[OFF]" };
-                let pwr = if module.power_generation > 0.0 {
-                    format!("Pwr:+{:.0}", module.power_generation)
-                } else if module.power_consumption > 0.0 {
-                    format!("Pwr:-{:.0}", module.power_consumption)
-                } else {
-                    "Pwr:0".to_string()
-                };
-                let cursor = if row_index == 0 { "> " } else { "  " };
-                let text = format!(
-                    "{}{} {} - HP:{:.0}/{:.0} {}",
-                    cursor, status, module.module_type.name(),
-                    module.health, module.max_health, pwr,
-                );
-                let color = if module.is_active {
-                    theme::ThemeColors::STATUS_OK
-                } else {
-                    theme::ThemeColors::TEXT_MUTED
-                };
-
+                // Category header
                 parent.spawn((
-                    Node {
-                        padding: UiRect::new(Val::Px(theme::ThemeSpacing::SM), Val::Px(theme::ThemeSpacing::SM), Val::Px(theme::ThemeSpacing::XS), Val::Px(theme::ThemeSpacing::XS)),
-                        margin: UiRect::bottom(Val::Px(theme::ThemeSpacing::XS)),
-                        ..default()
-                    },
-                    BackgroundColor(if row_index == 0 { theme::ThemeColors::BG_ELEVATED } else { theme::ThemeColors::BG_CARD }),
-                )).with_children(|card| {
-                    card.spawn((
-                        (Text::new(&text), TextFont { font_size: FontSize::Px(theme::ThemeFonts::BODY), ..default() }, TextColor(color)),
-                        ModuleListItem(entity),
-                    ));
-                });
-                row_index += 1;
+                    Text::new(format!("--- {} ---", cat.name())),
+                    TextFont { font_size: FontSize::Px(theme::ThemeFonts::H3), ..default() },
+                    TextColor(theme::ThemeColors::ACCENT_YELLOW),
+                    Node { flex_shrink: 0.0, ..default() },
+                ));
+
+                for &(entity, module) in modules.iter() {
+                    let picked = row_index == 0;
+                    parent.spawn((
+                        Node {
+                            padding: UiRect::new(Val::Px(theme::ThemeSpacing::SM), Val::Px(theme::ThemeSpacing::SM), Val::Px(theme::ThemeSpacing::XS), Val::Px(theme::ThemeSpacing::XS)),
+                            margin: UiRect::bottom(Val::Px(theme::ThemeSpacing::XS)),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        BackgroundColor(if picked { theme::ThemeColors::BG_ELEVATED } else { theme::ThemeColors::BG_CARD }),
+                    )).with_children(|card| {
+                        card.spawn((
+                            (Text::new(module_row_text(module, picked)), TextFont { font_size: FontSize::Px(theme::ThemeFonts::BODY), ..default() }, TextColor(module_row_color(module))),
+                            ModuleListItem { module: entity, row: row_index, group },
+                        ));
+                    });
+                    row_index += 1;
+                }
+                group += 1;
             }
-        }
+        });
 
         if row_index == 0 {
-            parent.spawn((Text::new("No modules installed"), TextFont { font_size: FontSize::Px(theme::ThemeFonts::BODY), ..default() }, TextColor(theme::ThemeColors::TEXT_MUTED)));
+            panel.spawn((Text::new("No modules installed"), TextFont { font_size: FontSize::Px(theme::ThemeFonts::BODY), ..default() }, TextColor(theme::ThemeColors::TEXT_MUTED)));
         }
 
-        parent.spawn((Text::new("Up/Down: Select  Enter: Toggle  P: Close"), TextFont { font_size: FontSize::Px(theme::ThemeFonts::CAPTION), ..default() }, TextColor(theme::ThemeColors::TEXT_MUTED)));
+        panel.spawn((Text::new("Up/Down: Select  Left/Right: Group  Enter: Toggle  P: Close"), TextFont { font_size: FontSize::Px(theme::ThemeFonts::CAPTION), ..default() }, TextColor(theme::ThemeColors::TEXT_MUTED)));
     });
 }
 
-/// Handles Up/Down/Enter input on the module panel
+/// Handles the arrows and Enter on the module panel. The selection is the
+/// row as drawn (`ModuleListItem::row`): a query hands the rows out in its
+/// own order, and counting by that switched off a part other than the one
+/// under the cursor.
 fn module_panel_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut panel_query: Query<&mut ModuleListSelection, With<ModulePanelOverlay>>,
@@ -3613,26 +3685,40 @@ fn module_panel_input(
 ) {
     let Ok(mut selection) = panel_query.single_mut() else { return };
 
-    let items: Vec<Entity> = item_query.iter().map(|(item, ..)| item.0).collect();
-    let count = items.len();
+    let mut rows: Vec<(usize, usize, Entity)> = item_query.iter().map(|(item, ..)| (item.row, item.group, item.module)).collect();
+    rows.sort_by_key(|r| r.0);
+    let count = rows.len();
     if count == 0 { return; }
 
-    let old_idx = selection.0;
-    let mut changed = false;
-
+    let old_idx = selection.0.min(count - 1);
+    let mut new_idx = old_idx;
     if keyboard.just_pressed(KeyCode::ArrowUp) {
-        selection.0 = if old_idx == 0 { count - 1 } else { old_idx - 1 };
-        changed = true;
+        new_idx = (old_idx + count - 1) % count;
     }
     if keyboard.just_pressed(KeyCode::ArrowDown) {
-        selection.0 = if old_idx + 1 >= count { 0 } else { old_idx + 1 };
-        changed = true;
+        new_idx = (old_idx + 1) % count;
+    }
+    // A group at a time: to its first row, round from the last to the first.
+    let groups = rows[count - 1].1 + 1;
+    let group = rows[old_idx].1;
+    let jump = if keyboard.just_pressed(KeyCode::ArrowRight) {
+        Some((group + 1) % groups)
+    } else if keyboard.just_pressed(KeyCode::ArrowLeft) {
+        Some((group + groups - 1) % groups)
+    } else {
+        None
+    };
+    if let Some(to) = jump {
+        new_idx = rows.iter().position(|r| r.1 == to).unwrap_or(old_idx);
+    }
+    let mut changed = new_idx != old_idx;
+    if changed {
+        selection.0 = new_idx;
     }
 
     // Toggle is_active on Enter
     if keyboard.just_pressed(KeyCode::Enter) {
-        let target_entity = items[selection.0];
-        if let Ok(mut module) = module_query.get_mut(target_entity) {
+        if let Ok(mut module) = module_query.get_mut(rows[new_idx].2) {
             module.is_active = !module.is_active;
             let state_str = if module.is_active { "ON" } else { "OFF" };
             notifications.write(ShowNotification {
@@ -3646,32 +3732,61 @@ fn module_panel_input(
 
     if !changed { return; }
 
-    // Rebuild text for all rows, and highlight the selected row's card background
-    let new_idx = selection.0;
-    for (i, (item, mut text, mut text_color, card)) in item_query.iter_mut().enumerate() {
-        let Ok(module) = module_query.get(item.0) else { continue };
-        let cursor = if i == new_idx { "> " } else { "  " };
-        let status = if module.is_active { "[ON] " } else { "[OFF]" };
-        let pwr = if module.power_generation > 0.0 {
-            format!("Pwr:+{:.0}", module.power_generation)
-        } else if module.power_consumption > 0.0 {
-            format!("Pwr:-{:.0}", module.power_consumption)
-        } else {
-            "Pwr:0".to_string()
-        };
-        text.0 = format!(
-            "{}{} {} - HP:{:.0}/{:.0} {}",
-            cursor, status, module.module_type.name(),
-            module.health, module.max_health, pwr,
-        );
-        text_color.0 = if module.is_active {
-            theme::ThemeColors::STATUS_OK
-        } else {
-            theme::ThemeColors::TEXT_MUTED
-        };
+    // The two rows that changed, and only those: writing all of several
+    // hundred made the text of every one be laid out again.
+    for (item, mut text, mut text_color, card) in item_query.iter_mut() {
+        if item.row != new_idx && item.row != old_idx { continue; }
+        let Ok(module) = module_query.get(item.module) else { continue };
+        let picked = item.row == new_idx;
+        text.0 = module_row_text(module, picked);
+        text_color.0 = module_row_color(module);
         if let Ok(mut bg) = card_query.get_mut(card.0) {
-            bg.0 = if i == new_idx { theme::ThemeColors::BG_ELEVATED } else { theme::ThemeColors::BG_CARD };
+            bg.0 = if picked { theme::ThemeColors::BG_ELEVATED } else { theme::ThemeColors::BG_CARD };
         }
+    }
+}
+
+/// Room left above the first row of a group for its heading.
+const GROUP_HEADING: f32 = 30.0;
+
+/// How far to scroll a list `view` tall, now at `scroll`, so that the row
+/// spanning `top..bottom` (from the list's own top edge as it stands) shows.
+/// The first row of a group (`leads`) out of sight comes to the top, under
+/// its heading, with the rest of its group below it.
+fn scroll_to_show(scroll: f32, view: f32, top: f32, bottom: f32, leads: bool) -> f32 {
+    if leads && (top < GROUP_HEADING || bottom > view) {
+        (scroll + top - GROUP_HEADING).max(0.0)
+    } else if top < 0.0 {
+        (scroll + top).max(0.0)
+    } else if bottom > view {
+        scroll + bottom - view
+    } else {
+        scroll
+    }
+}
+
+/// Keep the selected row of the module panel in sight.
+fn module_list_follows(
+    panel: Query<Ref<ModuleListSelection>, With<ModulePanelOverlay>>,
+    items: Query<(&ModuleListItem, &ChildOf)>,
+    cards: Query<(&ComputedNode, &bevy::ui::UiGlobalTransform), Without<ModuleListScroll>>,
+    mut list: Query<(&ComputedNode, &bevy::ui::UiGlobalTransform, &mut ScrollPosition), With<ModuleListScroll>>,
+) {
+    let Ok(selection) = panel.single() else { return };
+    if !selection.is_changed() {
+        return;
+    }
+    let Ok((view, view_at, mut scroll)) = list.single_mut() else { return };
+    let Some((item, card)) = items.iter().find(|(i, _)| i.row == selection.0) else { return };
+    let leads = !items.iter().any(|(i, _)| i.group == item.group && i.row < item.row);
+    let Ok((row, row_at)) = cards.get(card.parent()) else { return };
+    // ComputedNode is physical pixels; ScrollPosition is logical.
+    let inv = view.inverse_scale_factor;
+    let list_top = view_at.translation.y - view.size.y / 2.0;
+    let top = (row_at.translation.y - row.size.y / 2.0 - list_top) * inv;
+    let to = scroll_to_show(scroll.0.y, view.size.y * inv, top, top + row.size.y * inv, leads);
+    if scroll.0.y != to {
+        scroll.0.y = to;
     }
 }
 
@@ -4001,7 +4116,7 @@ fn get_docking_services(
 
     let hull_damage = 1.0 - hull_state.hull_integrity;
     let hull_repair_full_cost = (hull_damage * 500.0 * discounts.hull_repair * far) as u32;
-    let scrap_have = inventory.items.get(&ItemType::ScrapMetal).copied().unwrap_or(0);
+    let scrap_have = inventory.spare(ItemType::ScrapMetal);
     let scrap_usable = (hull_repair_full_cost / 50).min(scrap_have);
     let hull_repair_cost = hull_repair_full_cost.saturating_sub(scrap_usable * 50);
 
@@ -4018,7 +4133,7 @@ fn get_docking_services(
     let (ammo_needed, ammo_cost) = rearm_bill(&rack, discounts.ammo);
 
     let hire_full_cost = ((200 + (crew_count as u32) * 50) as f32 * far) as u32;
-    let bio_have = inventory.items.get(&ItemType::BioSample).copied().unwrap_or(0);
+    let bio_have = inventory.spare(ItemType::BioSample);
     let bio_usable = (hire_full_cost / 60).min(bio_have);
     let hire_cost = hire_full_cost.saturating_sub(bio_usable * 60);
 
@@ -4550,6 +4665,16 @@ pub struct RightColumn;
 #[derive(Resource, Default)]
 struct StationServicesRequested(bool);
 
+/// No job board or hiring board up. Both take the arrows and Enter, and so
+/// does the shop under them: Enter on a job also tried to hire a hand for
+/// 15,470 credits. While a board is open the keys are its alone.
+pub(crate) fn no_board_open(
+    jobs: Option<Res<crate::contracts::MissionBoardOpen>>,
+    hiring: Option<Res<crate::crew::hiring::HiringBoardOpen>>,
+) -> bool {
+    !jobs.is_some_and(|b| b.0) && !hiring.is_some_and(|b| b.0)
+}
+
 /// U at a station berth opens the services menu, or closes it if it's up.
 fn station_services_key(
     keyboard: Res<ButtonInput<KeyCode>>,
@@ -4718,12 +4843,12 @@ fn docking_menu_input(
                     });
                 } else {
                     const SCRAP_VALUE: u32 = 50;
-                    let scrap_have = inventory.items.get(&ItemType::ScrapMetal).copied().unwrap_or(0);
+                    let scrap_have = inventory.spare(ItemType::ScrapMetal);
                     let scrap_used = (full_cost / SCRAP_VALUE).min(scrap_have);
                     let cost = full_cost.saturating_sub(scrap_used * SCRAP_VALUE);
                     if currency.credits >= cost {
                         if scrap_used > 0 {
-                            inventory.remove_item(ItemType::ScrapMetal, scrap_used);
+                            inventory.take_spare(ItemType::ScrapMetal, scrap_used);
                         }
                         currency.credits -= cost;
                         hull_state.hull_integrity = 1.0;
@@ -4804,13 +4929,13 @@ fn docking_menu_input(
                 } else {
                     let mut fuel_added = 0.0f32;
                     // Each FuelCell provides 50 fuel
-                    let fuel_cells = inventory.items.get(&ItemType::FuelCell).copied().unwrap_or(0);
+                    let fuel_cells = inventory.spare(ItemType::FuelCell);
                     let cells_needed = ((fuel_missing / 50.0).ceil() as u32).min(fuel_cells);
                     if cells_needed > 0 {
                         let fuel_from_cells = (cells_needed as f32 * 50.0).min(fuel_missing);
                         fuel_state.current_fuel += fuel_from_cells;
                         fuel_added += fuel_from_cells;
-                        inventory.remove_item(ItemType::FuelCell, cells_needed);
+                        inventory.take_spare(ItemType::FuelCell, cells_needed);
                         notifications.write(ShowNotification {
                             message: format!("Used {} FuelCells (+{:.0} fuel)", cells_needed, fuel_from_cells),
                             notification_type: NotificationType::Info,
@@ -4873,7 +4998,7 @@ fn docking_menu_input(
                 let plan = plan_rearm(
                     &weapon_read_query_hack,
                     discounts.ammo,
-                    inventory.items.get(&ItemType::AmmoCrate).copied().unwrap_or(0),
+                    inventory.spare(ItemType::AmmoCrate),
                     currency.credits,
                 );
                 if plan.wanted == 0 {
@@ -4890,7 +5015,7 @@ fn docking_menu_input(
                     });
                 } else {
                     if plan.crates_used > 0 {
-                        inventory.remove_item(ItemType::AmmoCrate, plan.crates_used);
+                        inventory.take_spare(ItemType::AmmoCrate, plan.crates_used);
                         notifications.write(ShowNotification {
                             message: format!("Used {} AmmoCrates (+{} rounds)", plan.crates_used, plan.from_crates),
                             notification_type: NotificationType::Info,
@@ -4936,12 +5061,12 @@ fn docking_menu_input(
                     // ScrapMetal offset, since hiring is all-or-nothing too.
                     let full_cost = ((200 + (crew_count as u32) * 50) as f32 * far) as u32;
                     const BIOSAMPLE_VALUE: u32 = 60;
-                    let bio_have = inventory.items.get(&ItemType::BioSample).copied().unwrap_or(0);
+                    let bio_have = inventory.spare(ItemType::BioSample);
                     let bio_used = (full_cost / BIOSAMPLE_VALUE).min(bio_have);
                     let cost = full_cost.saturating_sub(bio_used * BIOSAMPLE_VALUE);
                     if currency.credits >= cost {
                         if bio_used > 0 {
-                            inventory.remove_item(ItemType::BioSample, bio_used);
+                            inventory.take_spare(ItemType::BioSample, bio_used);
                         }
                         currency.credits -= cost;
                         let crew_names = ["Morgan", "Rivera", "Chen", "Volkov", "Okafor", "Tanaka", "Andersen", "Reyes",
@@ -5199,14 +5324,14 @@ fn docking_menu_input(
 
     let hull_damage = 1.0 - hull_state.hull_integrity;
     let hull_repair_full_cost = (hull_damage * 500.0 * discounts.hull_repair * far) as u32;
-    let scrap_have = inventory.items.get(&ItemType::ScrapMetal).copied().unwrap_or(0);
+    let scrap_have = inventory.spare(ItemType::ScrapMetal);
     let scrap_usable = (hull_repair_full_cost / 50).min(scrap_have);
     let hull_repair_cost = hull_repair_full_cost.saturating_sub(scrap_usable * 50);
     let o2_missing = oxygen_state.max_oxygen - oxygen_state.current_oxygen;
     let o2_cost = (o2_missing * 2.0) as u32;
     let (ammo_needed, ammo_cost) = rearm_bill(&weapon_data, discounts.ammo);
     let hire_full_cost = ((200 + (crew_count as u32) * 50) as f32 * far) as u32;
-    let bio_have = inventory.items.get(&ItemType::BioSample).copied().unwrap_or(0);
+    let bio_have = inventory.spare(ItemType::BioSample);
     let bio_usable = (hire_full_cost / 60).min(bio_have);
     let hire_cost = hire_full_cost.saturating_sub(bio_usable * 60);
     let (sell_desc, sell_total) = {
@@ -5468,6 +5593,44 @@ mod one_warp_key_tests {
         let dash = app.world_mut().query_filtered::<(), With<MapWarpCharging>>().iter(app.world()).count() == 1;
         let jump = app.world_mut().query_filtered::<(), With<WarpCharging>>().iter(app.world()).count() == 1;
         (dash, jump)
+    }
+
+    fn flown_by_the_station() -> crate::world::docking::Docking {
+        let mut docking = crate::world::docking::Docking::default();
+        let east = crate::world::berths::east_lane(14_000.0, 1_200.0);
+        let settings = menu_buttons::GameSettings::default();
+        assert!(crate::world::docking::begin_docking(&mut docking, &settings, 0, Vec2::ZERO, &east, 22_000.0, Vec2::new(30_000.0, 0.0), 0.0, 1_200.0, String::new()));
+        docking
+    }
+
+    /// While the station flies the ship, a dash is refused before it costs
+    /// anything; one already charging when it takes the ship is called off,
+    /// with the fuel still in the tank and the ship where it was.
+    #[test]
+    fn no_dash_while_the_station_has_the_ship() {
+        let mut app = app();
+        app.init_resource::<Assets<Image>>().add_systems(PostUpdate, execute_warp_dash);
+        app.insert_resource(crate::vfx::effect_textures::EffectTextures::empty());
+        app.insert_resource(flown_by_the_station());
+        let ship = app.world_mut().query_filtered::<Entity, With<Ship>>().single(app.world()).unwrap();
+        app.world_mut().entity_mut(ship).insert(Velocity(Vec2::ZERO));
+        app.world_mut().resource_mut::<PendingWarpTarget>().0 = Some(Vec2::new(30_000.0, 0.0));
+        press(&mut app, KeyCode::KeyG);
+        assert_eq!(charging(&mut app), (false, false), "a dash charged while the station had the ship");
+
+        app.insert_resource(crate::world::docking::Docking::default());
+        press(&mut app, KeyCode::KeyG);
+        assert_eq!(charging(&mut app), (true, false));
+        let fuel = app.world().resource::<FuelState>().current_fuel;
+        app.insert_resource(flown_by_the_station());
+        let mut q = app.world_mut().query::<(&mut MapWarpCharging, &mut Transform)>();
+        let (mut c, _) = q.single_mut(app.world_mut()).unwrap();
+        c.charge_timer.finish();
+        app.update();
+        assert_eq!(charging(&mut app), (false, false));
+        assert_eq!(app.world().resource::<FuelState>().current_fuel, fuel, "the fuel went and the ship didn't");
+        let at = app.world_mut().query_filtered::<&Transform, With<Ship>>().single(app.world()).unwrap().translation;
+        assert_eq!(at, Vec3::ZERO);
     }
 
     /// A point on the system map dashes; a pick on the galaxy map jumps.
@@ -5733,6 +5896,47 @@ mod station_services_tests {
         assert_eq!(pending(&app), None);
     }
 
+    /// With a board up over the shop, Escape shuts the board and leaves the
+    /// shop; the next one shuts the shop.
+    #[test]
+    fn escape_shuts_the_board_before_the_shop() {
+        let mut app = berth_app();
+        let shop = app.world_mut().spawn(DockingOverlay).id();
+        let board = app.world_mut().spawn(crate::contracts::ui::MissionBoardPanel).id();
+        app.world_mut().resource_mut::<crate::contracts::MissionBoardOpen>().0 = true;
+        press(&mut app, KeyCode::Escape);
+        assert!(app.world().get_entity(board).is_err());
+        assert!(!app.world().resource::<crate::contracts::MissionBoardOpen>().0);
+        assert!(app.world().get_entity(shop).is_ok(), "both went at once");
+        assert_eq!(pending(&app), None);
+        press(&mut app, KeyCode::Escape);
+        assert!(app.world().get_entity(shop).is_err());
+        assert_eq!(pending(&app), None);
+    }
+
+    /// The shop's keys are off while either board is up.
+    #[test]
+    fn a_board_has_the_keys_to_itself() {
+        #[derive(Resource, Default)]
+        struct Heard(u32);
+        let mut app = App::new();
+        app.init_resource::<crate::contracts::MissionBoardOpen>()
+            .init_resource::<crate::crew::hiring::HiringBoardOpen>()
+            .init_resource::<Heard>()
+            .add_systems(Update, (|mut h: ResMut<Heard>| h.0 += 1).run_if(no_board_open));
+        app.update();
+        assert_eq!(app.world().resource::<Heard>().0, 1);
+        app.world_mut().resource_mut::<crate::contracts::MissionBoardOpen>().0 = true;
+        app.update();
+        app.world_mut().resource_mut::<crate::contracts::MissionBoardOpen>().0 = false;
+        app.world_mut().resource_mut::<crate::crew::hiring::HiringBoardOpen>().0 = true;
+        app.update();
+        assert_eq!(app.world().resource::<Heard>().0, 1, "the shop heard keys meant for a board");
+        app.world_mut().resource_mut::<crate::crew::hiring::HiringBoardOpen>().0 = false;
+        app.update();
+        assert_eq!(app.world().resource::<Heard>().0, 2);
+    }
+
     /// Escape takes the services down instead of pausing behind them.
     #[test]
     fn escape_closes_the_services_without_pausing() {
@@ -5860,5 +6064,103 @@ mod built_gun_name_tests {
         assert_eq!(built_gun_rack_name(60.0), "60 mm Gun");
         assert_eq!(built_gun_rack_name(280.0), "280 mm Gun");
         assert_eq!(built_gun_rack_name(500.0), "500 mm Gun");
+    }
+}
+
+#[cfg(test)]
+mod module_panel_tests {
+    use super::*;
+
+    fn part(t: ModuleType) -> Module {
+        Module {
+            module_type: t, health: 50.0, max_health: 50.0, power_consumption: 0.0, power_generation: 0.0,
+            is_active: false, grid_position: IVec2::ZERO, size: IVec2::ONE, rotation: Rotation::East,
+        }
+    }
+
+    fn press(app: &mut App, key: KeyCode) {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release_all();
+        keys.clear();
+        keys.press(key);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+    }
+
+    /// The rows from the top of the list down, as the panel's children stand.
+    fn drawn(app: &mut App) -> Vec<String> {
+        let list = app.world_mut().query_filtered::<Entity, With<ModuleListScroll>>().single(app.world()).unwrap();
+        let cards: Vec<Entity> = app.world().get::<Children>(list).unwrap().iter().collect();
+        cards
+            .iter()
+            .filter_map(|c| app.world().get::<Children>(*c)?.iter().find_map(|t| Some(app.world().get::<Text>(t)?.0.clone())))
+            .collect()
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .add_message::<ShowNotification>()
+            .add_systems(Update, (toggle_module_panel, module_panel_input).chain());
+        // Built in no order at all, some of them with parts that put them in
+        // tables of their own (which is what a query goes by).
+        for (i, t) in [ModuleType::DarkWard, ModuleType::SmallReactor, ModuleType::SmallCargo, ModuleType::SmallReactor, ModuleType::SignalJammer, ModuleType::HelmStation]
+            .into_iter()
+            .enumerate()
+        {
+            let e = app.world_mut().spawn(part(t)).id();
+            if i % 2 == 0 {
+                app.world_mut().entity_mut(e).insert(Transform::default());
+            }
+        }
+        press(&mut app, KeyCode::KeyP);
+        app
+    }
+
+    /// Enter switches the row the cursor is drawn on, all the way down.
+    #[test]
+    fn enter_switches_the_row_under_the_cursor() {
+        let mut app = app();
+        let rows = drawn(&mut app).len();
+        assert_eq!(rows, 6);
+        for i in 0..rows {
+            let before = drawn(&mut app);
+            assert_eq!(before.iter().position(|r| r.starts_with("> ")), Some(i), "{before:?}");
+            assert_eq!(before.iter().filter(|r| r.starts_with("> ")).count(), 1);
+            press(&mut app, KeyCode::Enter);
+            let after = drawn(&mut app);
+            for (n, row) in after.iter().enumerate() {
+                assert_eq!(row.contains("[ON]"), n <= i, "row {n} after switching row {i}: {after:?}");
+            }
+            // The part itself, not only the words on the row.
+            let on = app.world_mut().query::<&Module>().iter(app.world()).filter(|m| m.is_active).count();
+            assert_eq!(on, i + 1);
+            press(&mut app, KeyCode::ArrowDown);
+        }
+        assert!(drawn(&mut app)[0].starts_with("> "), "round to the top again");
+    }
+
+    /// Right steps through the groups, so a ward behind four hundred plates
+    /// and guns is a few presses away.
+    #[test]
+    fn right_goes_a_group_at_a_time() {
+        let mut app = app();
+        let mut found = false;
+        for _ in 0..5 {
+            press(&mut app, KeyCode::ArrowRight);
+            let rows = drawn(&mut app);
+            found |= rows.iter().any(|r| r.starts_with("> ") && r.contains("Dark Ward"));
+        }
+        assert!(found, "{:?}", drawn(&mut app));
+    }
+
+    #[test]
+    fn the_list_scrolls_only_as_far_as_it_must() {
+        assert_eq!(scroll_to_show(100.0, 300.0, 20.0, 40.0, false), 100.0, "in sight: left alone");
+        assert_eq!(scroll_to_show(100.0, 300.0, 290.0, 310.0, false), 110.0, "just below");
+        assert_eq!(scroll_to_show(100.0, 300.0, -30.0, -10.0, false), 70.0, "just above");
+        assert_eq!(scroll_to_show(10.0, 300.0, -30.0, -10.0, false), 0.0);
+        assert_eq!(scroll_to_show(100.0, 300.0, 400.0, 420.0, true), 470.0, "a group's first row: up under its heading");
+        assert_eq!(scroll_to_show(0.0, 300.0, 30.0, 50.0, true), 0.0, "the top of the list stays the top");
     }
 }

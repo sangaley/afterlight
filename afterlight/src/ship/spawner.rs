@@ -440,6 +440,9 @@ pub fn starts_active(module_type: ModuleType) -> bool {
             // that was never switched on never shuts.
             | ModuleType::EmergencyBulkhead
             | ModuleType::AirlockValve
+            // Built switched off, a Dark Ward read as no ward at all, and the
+            // drive refused the last jump of the story.
+            | ModuleType::DarkWard
     )
 }
 
@@ -1390,6 +1393,13 @@ mod spawn_activation_tests {
     ///
     /// This is the third time a hidden power toggle has read as a broken
     /// feature (guns, then radar, now this), which is why it is a test.
+    /// The fourth: a ward built and switched off, and a drive that said it
+    /// needed a ward aboard.
+    #[test]
+    fn a_dark_ward_spawns_active() {
+        assert!(starts_active(ModuleType::DarkWard));
+    }
+
     #[test]
     fn airlocks_spawn_active() {
         for module_type in [ModuleType::AirlockChamber, ModuleType::DockingPort] {

@@ -242,6 +242,9 @@ struct SceneStation {
     color: Color,
     world: Vec2,
     galaxy: Vec2,
+    /// Where a dash to it goes: beside it, for a starport (its city is tens
+    /// of kilometres across, and its planet right behind).
+    dash: Vec2,
 }
 
 struct SceneShips {
@@ -500,6 +503,7 @@ fn chart_system(sys: &StarSystemDef, galaxy_map: &GalaxyMap, standing: &FactionS
             color: crate::world::home_base::station_accent(s.kind),
             world: s.pos,
             galaxy: frame.to_galaxy(s.pos),
+            dash: s.pos,
         })
         .collect();
     SceneSystem {
@@ -561,7 +565,14 @@ fn fleet_words(fleet: &SimFleet) -> (String, String) {
 pub struct MapWorld<'w, 's> {
     ai_ships: Query<'w, 's, (&'static Transform, &'static AiShipType, Has<CivilianHull>, Option<&'static FleetMember>), (With<AiShip>, Without<crate::ai_ship::components::AiShipWreck>)>,
     bounty_ships: Query<'w, 's, (&'static Transform, &'static BountyTarget), With<AiShip>>,
-    planets: Query<'w, 's, (&'static Transform, &'static crate::celestial::components::CelestialBody), With<crate::celestial::components::Planet>>,
+    planets: Query<
+        'w,
+        's,
+        (&'static Transform, &'static crate::celestial::components::CelestialBody, Option<&'static crate::celestial::capital_worlds::CapitalWorld>),
+        With<crate::celestial::components::Planet>,
+    >,
+    /// The starport of the system you're in (diplomacy::stations).
+    ports: Res<'w, crate::diplomacy::stations::FactionStations>,
     player: Query<'w, 's, &'static Transform, With<Ship>>,
     standing: Res<'w, FactionStanding>,
     sim: Res<'w, WorldSimulation>,
@@ -623,6 +634,14 @@ fn sim_fleets(sys: &mut SceneSystem, sim: &WorldSimulation, standing: &FactionSt
     }
 }
 
+/// The name a planet was charted under. A capital world is renamed when you
+/// arrive ("Morrow I" is "Morrow Prime"): looked up by its new name it was
+/// never found, and the map left it at the spot it started the game in while
+/// the real one, starport and all, went on round its orbit.
+fn charted_name<'a>(body: &'a crate::celestial::components::CelestialBody, capital: Option<&'a crate::celestial::capital_worlds::CapitalWorld>) -> &'a str {
+    capital.map_or(body.name.as_str(), |c| c.numbered_name.as_str())
+}
+
 fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTarget>) -> Scene {
     let standing = &*world.standing;
     let here_id = world.streaming.loaded_system;
@@ -679,9 +698,10 @@ fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTar
         // Your own system is the real thing: where the planets are right now,
         // the stations as they stand, the ships actually on screen.
         for planet in &mut sys.planets {
-            if let Some((t, _)) = world.planets.iter().find(|(_, body)| body.name == planet.name) {
+            if let Some((t, body, _)) = world.planets.iter().find(|(_, body, capital)| charted_name(body, *capital) == planet.name) {
                 planet.world = t.translation.truncate();
                 planet.galaxy = sys.frame.to_galaxy(planet.world);
+                planet.name = body.name.clone();
             }
         }
         sys.stations = world.stations.sites.iter()
@@ -691,8 +711,21 @@ fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTar
                 color: crate::world::home_base::station_accent(s.kind),
                 world: s.pos,
                 galaxy: sys.frame.to_galaxy(s.pos),
+                dash: s.pos,
             })
             .collect();
+        // And the starport of whoever holds the system, by its planet: where
+        // the people are, and where a job's cargo goes. It was on no map.
+        if let (Some((_, at, extent)), Some(owner)) = (world.ports.post.filter(|p| p.0 == sys.id), sys.owner) {
+            sys.stations.push(SceneStation {
+                name: crate::diplomacy::stations::starport_name(owner, sys.capital.then_some(sys.name.as_str())),
+                kind: "Starport",
+                color: faction_map_color(owner),
+                world: at,
+                galaxy: sys.frame.to_galaxy(at),
+                dash: crate::narrative::course::beside_port(you_world, at, extent),
+            });
+        }
         // Live ships by fleet, each counted where it actually is.
         let mut live: Vec<(Option<u32>, AiShipType, bool, Vec2, usize)> = Vec::new();
         for (t, faction, civilian, member) in world.ai_ships.iter() {
@@ -844,7 +877,7 @@ impl MapPick {
             MapPick::Nothing | MapPick::You => (None, None),
             MapPick::System(id) => inside(id, None),
             MapPick::Planet(id, i) => inside(id, scene.system(id).and_then(|s| s.planets.get(i)).map(|p| p.world)),
-            MapPick::Station(id, i) => inside(id, scene.system(id).and_then(|s| s.stations.get(i)).map(|p| p.world)),
+            MapPick::Station(id, i) => inside(id, scene.system(id).and_then(|s| s.stations.get(i)).map(|p| p.dash)),
             MapPick::Ships(id, i) => inside(id, scene.system(id).and_then(|s| s.ships.get(i)).map(|p| p.world)),
             MapPick::Point(world) => (Some(world), None),
             MapPick::Blind(pos) => (None, Some(GalaxyWarpTarget::BlindPoint(pos))),
@@ -2070,7 +2103,7 @@ fn list_row(p: &mut ChildSpawnerCommands, swatch: Color, name: &str, right: &str
     )).with_children(|row| {
         row.spawn((Node { width: Val::Px(8.0), height: Val::Px(8.0), flex_shrink: 0.0, ..default() }, BackgroundColor(swatch)));
         row.spawn(text_bundle(name, F::BODY_SMALL, name_color));
-        row.spawn((text_bundle(right, F::CAPTION, C::TEXT_MUTED), Node { margin: UiRect::left(Val::Auto), ..default() }));
+        row.spawn((text_bundle(right, F::CAPTION, C::TEXT_MUTED), Node { margin: UiRect::left(Val::Auto), flex_shrink: 0.0, ..default() }));
     });
 }
 
@@ -2234,7 +2267,7 @@ fn paint_side(p: &mut ChildSpawnerCommands, state: &MapState) {
                 } else {
                     fact(p, "Docking", "Allowed", C::ACCENT_GREEN);
                 }
-                go_block(p, scene, id, station.world);
+                go_block(p, scene, id, station.dash);
             }
         }
         MapPick::Ships(id, i) => {
@@ -3113,5 +3146,67 @@ mod tests {
         let (a, b) = clip_to_stage(Vec2::new(-5000.0, 100.0), Vec2::new(5000.0, 100.0), STAGE).unwrap();
         assert_eq!((a.x, b.x), (0.0, STAGE.x));
         assert!(clip_to_stage(Vec2::new(-5000.0, -100.0), Vec2::new(5000.0, -100.0), STAGE).is_none());
+    }
+}
+
+#[cfg(test)]
+mod capital_on_the_map_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// In a capital system the map draws the capital world where it is, not
+    /// where it began, under its own name; and the starport beside it, which
+    /// a dash can be set for.
+    #[test]
+    fn the_capital_world_and_its_starport_are_where_they_are() {
+        use crate::celestial::components::{CelestialBody, CelestialBodyType, Planet};
+        let galaxy = crate::celestial::galaxy::generate_galaxy_map(42);
+        let def = galaxy.systems.iter().find(|s| s.capital && s.id != 0).unwrap().clone();
+        let mut app = App::new();
+        app.init_resource::<FactionStanding>()
+            .init_resource::<WorldSimulation>()
+            .init_resource::<crate::contracts::ContractState>()
+            .insert_resource(SystemStreamingManager { loaded_system: Some(def.id), current_galaxy_pos: def.galaxy_pos, ..default() })
+            .init_resource::<crate::world::home_base::SystemStations>()
+            .init_resource::<BorderWar>()
+            .init_resource::<HullState>()
+            .init_resource::<FuelState>()
+            .init_resource::<Inventory>()
+            .init_resource::<crate::resources::Statistics>()
+            .init_resource::<crate::diplomacy::contacts::Contacts>()
+            .init_resource::<crate::narrative::direction::Goal>()
+            .init_resource::<crate::narrative::course::Course>()
+            .init_resource::<crate::celestial::resources::GalaxyState>();
+        let mut galaxy = galaxy;
+        galaxy.systems.iter_mut().find(|s| s.id == def.id).unwrap().discovery = SystemDiscovery::Visited;
+        app.insert_resource(galaxy);
+        // Half an orbit from where it started, and renamed on arrival.
+        let now = def.local_center + Vec2::new(-310_000.0, 42_000.0);
+        let prime = crate::celestial::capital_worlds::capital_world_name(&def.name);
+        app.world_mut().spawn((
+            Transform::from_translation(now.extend(0.0)),
+            CelestialBody { body_type: CelestialBodyType::Planet, mass: 1.0, radius: 40_000.0, name: prime.clone() },
+            crate::celestial::capital_worlds::CapitalWorld { faction: def.faction.unwrap(), numbered_name: format!("{} {}", def.name, roman(1)) },
+            Planet { planet_type: crate::celestial::components::PlanetType::Terran, has_atmosphere: true, has_rings: false, resource_richness: 0.5 },
+        ));
+        let (port, extent) = (now + Vec2::new(-70_000.0, 0.0), 24_000.0);
+        app.insert_resource(crate::diplomacy::stations::FactionStations { post: Some((def.id, port, extent)), ..default() });
+        app.world_mut().spawn((Ship, Transform::from_translation(def.local_center.extend(0.0))));
+
+        app.world_mut()
+            .run_system_once(move |world: MapWorld| {
+                let scene = gather_scene(&world, None, None);
+                let sys = scene.system(def.id).expect("the system you're in");
+                assert!(sys.here);
+                let planet = sys.planets.iter().find(|p| p.name == prime).expect("the capital world, by its name");
+                assert_eq!(planet.world, now, "drawn where it was, not where it is");
+                let i = sys.stations.iter().position(|s| s.kind == "Starport").expect("no starport on the map");
+                assert_eq!(sys.stations[i].world, port);
+                let (dash, jump) = MapPick::Station(def.id, i).warp_target(&scene);
+                assert!(jump.is_none());
+                let off = dash.expect("no dash to it").distance(port);
+                assert!(off > extent && off < extent + 3_500.0, "a dash to {off} from its middle: in its hull, or out of docking reach");
+            })
+            .unwrap();
     }
 }

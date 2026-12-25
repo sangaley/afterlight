@@ -83,6 +83,7 @@ pub fn toggle_hiring_board(
     ship_query: Query<&Transform, With<Ship>>,
     crew: Query<&CrewMember, Without<crate::ai_ship::components::OwnedByAiShip>>,
     mut notifications: MessageWriter<ShowNotification>,
+    mut jobs: (ResMut<crate::contracts::MissionBoardOpen>, Query<Entity, With<crate::contracts::ui::MissionBoardPanel>>),
 ) {
     if !keyboard.just_pressed(KeyCode::KeyH) {
         return;
@@ -112,6 +113,11 @@ pub fn toggle_hiring_board(
     let aboard: Vec<String> = crew.iter().map(|c| c.name.clone()).collect();
     ensure_pool(&mut pool, station, &aboard);
     selection.0 = 0;
+    // One board at a time: both read the arrows and Enter.
+    jobs.0.0 = false;
+    for entity in &jobs.1 {
+        commands.entity(entity).despawn();
+    }
     open.0 = true;
 
     commands.spawn((

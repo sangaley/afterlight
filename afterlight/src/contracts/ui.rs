@@ -76,6 +76,7 @@ pub fn toggle_mission_board(
     mut notifications: MessageWriter<ShowNotification>,
     streaming: Res<crate::celestial::resources::SystemStreamingManager>,
     standing: Res<crate::diplomacy::FactionStanding>,
+    mut hiring: (ResMut<crate::crew::hiring::HiringBoardOpen>, Query<Entity, With<crate::crew::hiring::HiringPanel>>),
 ) {
     if !keyboard.just_pressed(KeyCode::KeyJ) { return; }
     // Shift+J belongs to the HUD tracker toggle (see toggle_contract_hud).
@@ -115,6 +116,12 @@ pub fn toggle_mission_board(
         .collect();
     generation::ensure_station_board(station, &mut contract_state, &rep, &mut sim, &active_systems, &spare);
 
+    // One board at a time: both read the arrows and Enter.
+    hiring.0.0 = false;
+    for entity in &hiring.1 {
+        commands.entity(entity).despawn();
+    }
+
     board_open.0 = true;
     commands.init_resource::<MissionBoardSelection>();
     // Spawn board root: a sheet down the right-hand side, like the map's
@@ -145,7 +152,7 @@ pub fn toggle_mission_board(
             BorderColor::all(Sheet::EDGE),
         )).with_children(|strip| {
             strip.spawn((Text::new(format!("JOB BOARD - {}", station_name(station).to_uppercase())), TextFont { font_size: FontSize::Px(ThemeFonts::BODY_SMALL), ..default() }, TextColor(Sheet::TITLE)));
-            strip.spawn((Text::new("J close"), TextFont { font_size: FontSize::Px(ThemeFonts::TINY), ..default() }, TextColor(Sheet::LABEL)));
+            strip.spawn((Text::new("J or Esc close"), TextFont { font_size: FontSize::Px(ThemeFonts::TINY), ..default() }, TextColor(Sheet::LABEL)));
         });
 
         // Scrollable content area

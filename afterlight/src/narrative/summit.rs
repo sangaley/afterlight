@@ -278,7 +278,7 @@ pub fn objective(contacts: &Contacts, work: &Jobs, galaxy: &GalaxyMap, standing:
         // The pieces this build has are in hand. First they are carried to
         // where the summit was; after that, the galaxy and the dark go on.
         if story.carry && !story.ending_seen {
-            let line = format!("{head}   carry the record into the tear on your map, to the empty berth\nIt is dark there: the warp drive needs a Dark Ward aboard.");
+            let line = format!("{head}   carry the record into the tear on your map, to the empty berth\nIt is dark there: the warp drive needs a Dark Ward aboard, switched on.");
             return SummitObjective { place: story.site, ..at(None, line, Aim::Nowhere, "the site") };
         }
         let lit = galaxy.systems.len().saturating_sub(super::front::taken_count(galaxy));

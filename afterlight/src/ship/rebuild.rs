@@ -366,12 +366,14 @@ pub fn crew_rebuild_system(
 
     // Materials up front: no scrap, no reconstruction.
     if !ghost.scrap_paid {
-        if !inventory.remove_item(ItemType::ScrapMetal, ghost.scrap_cost) {
+        if !inventory.take_spare(ItemType::ScrapMetal, ghost.scrap_cost) {
             if !*stall_notified {
                 *stall_notified = true;
+                let held = inventory.sealed.get(&ItemType::ScrapMetal).copied().unwrap_or(0);
+                let why = if held > 0 { format!("; {held} aboard is sealed for a job") } else { String::new() };
                 notifications.write(ShowNotification {
                     message: format!(
-                        "Rebuild waiting on ScrapMetal ({} needed for {})",
+                        "Rebuild waiting on ScrapMetal ({} needed for {}{why})",
                         ghost.scrap_cost,
                         ghost_name(&ghost.kind)
                     ),
@@ -503,6 +505,47 @@ mod rebuild_crew_tests {
             morale: 100.0,
             state: CrewState::Idle,
         }
+    }
+
+    /// Scrap sealed for a job is not the crew's to build with: they wait,
+    /// say why, and start once there is some to spare.
+    #[test]
+    fn a_job_s_scrap_is_not_built_with() {
+        let mut app = App::new();
+        let mut hold = Inventory::default();
+        hold.add_item(ItemType::ScrapMetal, 3);
+        hold.sealed.insert(ItemType::ScrapMetal, 3);
+        app.init_resource::<Time>()
+            .insert_resource(hold)
+            .add_message::<PlaceHullRequest>()
+            .add_message::<PlaceModuleRequest>()
+            .add_message::<ShowNotification>()
+            .add_message::<crate::combat::turret_deck::RebuildTurretPlate>()
+            .add_systems(Update, crew_rebuild_system);
+        app.insert_resource(RebuildQueue {
+            ghosts: vec![GhostBlock {
+                grid_position: IVec2::ZERO,
+                kind: GhostKind::Hull { layer: HullLayer::Outer, material: HullMaterial::Steel },
+                cells: vec![IVec2::ZERO],
+                progress: 0.0,
+                work_needed: 100.0,
+                scrap_cost: 1,
+                scrap_paid: false,
+                sprites: Vec::new(),
+                turret: None,
+                extras: None,
+            }],
+        });
+        app.world_mut().spawn(hand());
+        app.update();
+        assert_eq!(app.world().resource::<Inventory>().items[&ItemType::ScrapMetal], 3, "the job's scrap went into the hull");
+        assert!(!app.world().resource::<RebuildQueue>().ghosts[0].scrap_paid);
+        let said: Vec<String> = app.world_mut().resource_mut::<Messages<ShowNotification>>().drain().map(|n| n.message).collect();
+        assert!(said.iter().any(|m| m.contains("sealed for a job")), "{said:?}");
+        app.world_mut().resource_mut::<Inventory>().add_item(ItemType::ScrapMetal, 1);
+        app.update();
+        assert!(app.world().resource::<RebuildQueue>().ghosts[0].scrap_paid);
+        assert_eq!(app.world().resource::<Inventory>().items[&ItemType::ScrapMetal], 3);
     }
 
     /// Only our unposted hands work the ghost: not an enemy's crew, and not

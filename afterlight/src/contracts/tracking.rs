@@ -105,7 +105,7 @@ pub fn track_salvage_contracts(
     for contract in state.active_contracts.iter_mut() {
         if contract.status != ContractStatus::Active { continue; }
         if let ContractObjective::RetrieveSalvage { item_type, current_count, .. } = &mut contract.objective {
-            let held = inventory.items.get(item_type).copied().unwrap_or(0);
+            let held = inventory.spare(*item_type);
             *current_count = held;
         }
     }
@@ -265,8 +265,8 @@ fn turn_in_active(
 fn take_delivery(contract: &mut Contract, inventory: &mut Inventory) -> bool {
     let ContractObjective::RetrieveSalvage { item_type, target_count, current_count } = &mut contract.objective
     else { return true };
-    if inventory.remove_item(*item_type, *target_count) { return true; }
-    *current_count = inventory.items.get(item_type).copied().unwrap_or(0);
+    if inventory.take_spare(*item_type, *target_count) { return true; }
+    *current_count = inventory.spare(*item_type);
     false
 }
 
