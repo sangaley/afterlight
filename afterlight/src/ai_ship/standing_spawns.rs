@@ -116,9 +116,22 @@ pub fn hunt_size(standing: f32) -> (usize, bool) {
     (2 + (hate * 3.0).round() as usize, hate > 0.7)
 }
 
-/// The hulls of a hunter wing.
-fn hunter_hulls(faction: AiShipType, standing: f32, rng: &mut impl Rng) -> Option<Vec<fleet::Hull>> {
+/// Hunters at most in the space of someone who is your friend, and no capital
+/// with them: a warband of five with The Original at its head came for a ship
+/// stripping a wreck in friendly Calder, two hours in.
+const HUNT_AMONG_FRIENDS: usize = 3;
+
+/// `hunt_size`, in the space of an owner who thinks this of you.
+pub fn hunt_size_here(standing: f32, owner: Option<StandingTier>) -> (usize, bool) {
     let (size, capital) = hunt_size(standing);
+    match owner {
+        Some(StandingTier::Friendly | StandingTier::Allied) => (size.min(HUNT_AMONG_FRIENDS), false),
+        _ => (size, capital),
+    }
+}
+
+/// The hulls of a hunter wing.
+fn hunter_hulls(faction: AiShipType, (size, capital): (usize, bool), rng: &mut impl Rng) -> Option<Vec<fleet::Hull>> {
     let mut held = fleet::Held::new();
     let mut hulls = if capital {
         fleet::compose(faction, FleetKind::BattleGroup, rng, &mut held).unwrap_or_default()
@@ -195,6 +208,7 @@ pub fn standing_spawns(
     galaxy: Res<crate::celestial::resources::GalaxyMap>,
     streaming: Res<crate::celestial::resources::SystemStreamingManager>,
     player: Query<&Transform, With<Ship>>,
+    detail_out: Query<(), With<crate::crew::eva_salvage::EvaSalvaging>>,
     mut notes: MessageWriter<crate::events::ShowNotification>,
 ) {
     let Ok(player) = player.single() else { return };
@@ -228,6 +242,11 @@ pub fn standing_spawns(
     for faction in hunters {
         let waited = state.waiting.contains(&faction);
         let t = clock(&mut state.hunt_clock, faction, hunt_start(waited, first_hunt()));
+        // The clock stands still while your people are out on a wreck: a haul
+        // takes minutes, and every one was cut short by the next wing.
+        if !detail_out.is_empty() {
+            continue;
+        }
         *t -= dt;
         if *t > 0.0 {
             continue;
@@ -238,7 +257,7 @@ pub fn standing_spawns(
         if hunting {
             continue;
         }
-        let Some(hulls) = hunter_hulls(faction, standing.value(faction), &mut rng) else { continue };
+        let Some(hulls) = hunter_hulls(faction, hunt_size_here(standing.value(faction), system.faction.map(|o| standing.tier(o))), &mut rng) else { continue };
         let at = comes_from(Some(system), faction, player_pos, &mut rng);
         let id = send_fleet(&mut sim, faction, FleetKind::Raiders, &hulls, system_id, player_pos, at, Mission::Hunt { left: HUNT_LASTS }, &mut rng);
         info!("STANDING hunt: {:?} sends fleet {id} ({} ships) at standing {:.0}{}", faction, hulls.len(), standing.value(faction), if waited { ", waited for you" } else { "" });
@@ -537,13 +556,18 @@ mod tests {
         let (big, cap_big) = hunt_size(-100.0);
         assert_eq!((small, cap_small), (2, false));
         assert_eq!((big, cap_big), (5, true));
+        // Among friends, fewer come and no capital; anywhere else, all of it.
+        assert_eq!(hunt_size_here(-100.0, Some(StandingTier::Friendly)), (3, false));
+        assert_eq!(hunt_size_here(-41.0, Some(StandingTier::Allied)), (2, false));
+        assert_eq!(hunt_size_here(-100.0, Some(StandingTier::Neutral)), (5, true));
+        assert_eq!(hunt_size_here(-100.0, None), (5, true));
     }
 
     #[test]
     fn a_hunter_wing_is_the_size_its_hate_says() {
         let mut rng = rand::thread_rng();
         for standing in [-45.0, -70.0, -100.0] {
-            let hulls = hunter_hulls(AiShipType::TerranHegemony, standing, &mut rng).unwrap();
+            let hulls = hunter_hulls(AiShipType::TerranHegemony, hunt_size(standing), &mut rng).unwrap();
             let (size, capital) = hunt_size(standing);
             assert!(hulls.len() >= size.min(3) && hulls.len() <= size.max(3), "{standing}: {} hulls", hulls.len());
             if capital {

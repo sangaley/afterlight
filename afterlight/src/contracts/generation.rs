@@ -191,12 +191,12 @@ fn destroy_ship_reward(star: u8, ship_type: AiShipType, distance: f32, rng: &mut
 }
 
 /// Biggest hull a bounty of `star` stars may name, in blocks. The starter is
-/// about 1,400. The reworked fleet runs from 450-block scouts to 10,000-block
+/// about 600 (it was 1,400, and a one-star bounty went up to 1,600). The reworked fleet runs from 450-block scouts to 10,000-block
 /// capitals, and a bounty used to tag any ship of the faction: the first,
 /// one-star Kingdom bounty could be The Original.
 pub fn bounty_max_blocks(star: u8) -> usize {
     match star {
-        0 | 1 => 1_600,
+        0 | 1 => 800,
         2 => 3_500,
         3 => 6_000,
         _ => usize::MAX,

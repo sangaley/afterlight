@@ -4,9 +4,10 @@
 //! supergiant keeps a supergiant's distance:
 //!
 //! - inside `heat_edge` the hull burns, plate by plate, on the side facing it;
-//! - every so often it throws an eruption: a glowing patch on its edge for a
-//!   few seconds, then three crests running outward across a wedge of space as
-//!   far as `wave_edge`, weaker the further they get;
+//! - every so often it throws a coronal mass ejection: a loop of fire builds
+//!   on its edge for a few seconds, tears loose, and a cloud of plasma goes
+//!   out one way, swelling as it goes, as far as `wave_edge`. It burns and
+//!   shoves what it goes over, and nothing beside it;
 //! - nothing lives inside `wave_edge`: stations, planets, asteroids, wrecks
 //!   and the places ships fly between are all laid out beyond it.
 
@@ -22,7 +23,7 @@ use crate::events::{DamageSource, HullBreached, NotificationType, RoomDepressuri
 
 /// How far past a star's surface the hull burns, in star radii.
 pub const HEAT_REACH: f32 = 0.35;
-/// How far past it an eruption gets.
+/// How far past it an ejection gets before it has thinned out to nothing.
 pub const WAVE_REACH: f32 = 0.5;
 
 /// Where the heat stops, from a star's middle.
@@ -72,65 +73,92 @@ pub fn moved_out(def: &StarSystemDef, pos: Vec2) -> Vec2 {
     crate::ai_ship::traffic::clear_point(def, at, 6_000.0)
 }
 
-// -------------------------------------------------------------- eruptions
+// -------------------------------------------- coronal mass ejections
 
-/// Seconds an eruption glows on the star's edge before it lets go.
-pub const BUILDS_FOR: f32 = 9.0;
-/// Seconds its first crest takes to reach `wave_edge`.
-pub const RUNS_FOR: f32 = 30.0;
-/// Crests in one eruption, and how far each runs behind the last, in radii.
-pub const CRESTS: usize = 3;
-pub const CREST_GAP: f32 = 0.07;
-/// Seconds between eruptions, least and most.
-const EVERY: (f32, f32) = (22.0, 55.0);
+/// Seconds the loop builds on the star's edge before it tears loose.
+pub const BUILDS_FOR: f32 = 12.0;
+/// Seconds the cloud's front takes to reach `wave_edge`, where it is gone.
+pub const RUNS_FOR: f32 = 34.0;
+/// Seconds between ejections, least and most.
+const EVERY: (f32, f32) = (35.0, 80.0);
 /// At most this many at once (the shader has room for no more).
 pub const MOST_AT_ONCE: usize = 4;
 
-/// One eruption.
+/// One coronal mass ejection. The cloud is worked out the same way in
+/// assets/shaders/sun.wgsl, so what you see is what hits you: change one,
+/// change both.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Eruption {
-    /// Bearing from the star's middle, radians.
+    /// Bearing from the star's middle, radians: the way it goes.
     pub angle: f32,
-    /// Half its width, radians.
+    /// Half the cloud's width once it has swelled, in star radii.
     pub half_width: f32,
     /// 0..1.
     pub strength: f32,
-    /// Seconds since it let go; below zero it is still building.
+    /// Seconds since it tore loose; below zero it is still building.
     pub t: f32,
 }
 
+/// Where a cloud is: lengths in star radii, `middle` along its bearing past
+/// the surface.
+#[derive(Clone, Copy, Debug)]
+pub struct Plasma {
+    pub middle: f32,
+    pub half_length: f32,
+    pub half_width: f32,
+}
+
+fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 impl Eruption {
-    /// -1..0 while it builds, 0..1 as it runs, more as the last crests go.
+    /// -1..0 while it builds, 0..1 on its way out.
     pub fn progress(&self) -> f32 {
         if self.t < 0.0 { self.t / BUILDS_FOR } else { self.t / RUNS_FOR }
     }
 
-    /// How far off its middle `bearing` is, as a share of its half width.
-    pub fn across(&self, bearing: f32) -> f32 {
-        let d = (bearing - self.angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-        d.abs() / self.half_width
-    }
-
-    /// How far past the surface crest `k` is on `bearing`, in star radii; None
-    /// before it leaves, once it has died out, or off to the side of it.
-    /// (assets/shaders/sun.wgsl draws them by the same sum.)
-    pub fn crest(&self, bearing: f32, k: usize) -> Option<f32> {
-        let off = self.across(bearing);
-        if self.t <= 0.0 || off >= 1.0 {
+    /// The cloud now: its front goes out steadily, its back holds on to the
+    /// star for the first third and then follows slower, so it swells.
+    pub fn cloud(&self) -> Option<Plasma> {
+        if self.t <= 0.0 || self.over() {
             return None;
         }
-        let at = WAVE_REACH * self.progress() * (1.0 - 0.12 * off * off) - k as f32 * CREST_GAP;
-        (at > 0.0 && at < WAVE_REACH).then_some(at)
+        let p = self.progress();
+        let front = WAVE_REACH * p;
+        let back = WAVE_REACH * 0.45 * (p - 0.3).max(0.0) / 0.7;
+        Some(Plasma {
+            middle: (front + back) * 0.5,
+            half_length: ((front - back) * 0.5).max(0.004),
+            half_width: self.half_width * (0.25 + 0.75 * p),
+        })
     }
 
-    /// How hard a crest hits at `alt` radii past the surface: nothing at the
-    /// end of its reach.
-    pub fn force(&self, alt: f32, k: usize) -> f32 {
-        self.strength * (1.0 - alt / WAVE_REACH).clamp(0.0, 1.0) * [1.0, 0.6, 0.35][k.min(2)]
+    /// How thick the plasma is at `at`, from the star's middle in star radii:
+    /// 0 outside the cloud, thickest in its front and in the knot behind it,
+    /// all of it thinning out at the end of its reach.
+    pub fn plasma(&self, at: Vec2) -> f32 {
+        let Some(cloud) = self.cloud() else { return 0.0 };
+        let own = Vec2::from_angle(-self.angle).rotate(at) - Vec2::X;
+        let q = Vec2::new((own.x - cloud.middle) / cloud.half_length, own.y / cloud.half_width);
+        let d = q.length();
+        if d >= 1.0 {
+            return 0.0;
+        }
+        let shell = smoothstep(0.6, 0.86, d) * smoothstep(-0.7, 0.5, q.x);
+        let knot = (-((q.x + 0.35).powi(2) + q.y * q.y) * 5.0).exp();
+        self.strength * (0.25 + 0.75 * shell.max(knot)) * (1.0 - smoothstep(0.75, 1.0, self.progress()))
+    }
+
+    /// Whether something at `at` (star radii from its middle) is in its way.
+    fn heads_for(&self, at: Vec2) -> bool {
+        let own = Vec2::from_angle(-self.angle).rotate(at);
+        own.x > 0.0 && own.y.abs() < self.half_width * 1.2 && at.length() < 1.0 + WAVE_REACH
     }
 
     fn over(&self) -> bool {
-        self.progress() > 1.0 + (CRESTS - 1) as f32 * CREST_GAP / WAVE_REACH
+        self.progress() >= 1.0
     }
 }
 
@@ -142,17 +170,17 @@ pub struct SolarWeather {
     next: f32,
     /// How deep in the heat you are, 0..1.
     pub heat: f32,
-    /// A crest going over you: 1 as it hits, fading.
+    /// The plasma going over you: how thick, fading once you're out of it.
     pub flash: f32,
 }
 
-/// AFTERLIGHT_ERUPT=1: eruptions one after another, at you (checks, filming).
+/// AFTERLIGHT_ERUPT=1: ejections one after another, at you (checks, filming).
 fn erupt_now() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("AFTERLIGHT_ERUPT").ok().as_deref() == Some("1"))
 }
 
-/// Raise eruptions off the star here, and run the ones there are.
+/// Raise ejections off the star here, and run the ones there are.
 pub fn run_eruptions(
     time: Res<Time>,
     mut weather: ResMut<SolarWeather>,
@@ -181,7 +209,7 @@ pub fn run_eruptions(
     }
     weather.next = if erupt_now() { 14.0 } else { rng.gen_range(EVERY.0..EVERY.1) };
     let you = ship.single().ok().map(|t| (t.translation - tf.translation).truncate());
-    let half_width = rng.gen_range(0.32..0.7);
+    let half_width = rng.gen_range(0.17..0.30);
     // Near enough to see it, half of them come off the side you're on.
     let near = you.filter(|v| v.length() < body.radius * 3.0);
     let angle = match near {
@@ -191,9 +219,9 @@ pub fn run_eruptions(
     };
     let e = Eruption { angle, half_width, strength: rng.gen_range(0.7..1.0), t: -BUILDS_FOR };
     if let Some(v) = you {
-        if v.length() < wave_edge(body.radius) && e.across(v.to_angle()) < 1.1 {
+        if e.heads_for(v / body.radius) {
             notices.write(ShowNotification {
-                message: "Solar eruption building right below you. Get away from the sun.".into(),
+                message: "Coronal mass ejection building right below you. Get out of its way.".into(),
                 notification_type: NotificationType::Danger,
                 duration: 6.0,
             });
@@ -206,10 +234,10 @@ pub fn run_eruptions(
 
 /// Share of a plate's full health the heat takes a second, at the surface.
 const HEAT_PER_S: f32 = 0.10;
-/// Share of it a first crest takes at the surface.
-const WAVE_BITE: f32 = 0.40;
-/// How hard one pushes a ship outward, u/s.
-const WAVE_PUSH: f32 = 160.0;
+/// Share of it the thickest plasma takes a second.
+const PLASMA_PER_S: f32 = 0.07;
+/// How hard that shoves a ship the way it's going, u/s².
+const PLASMA_PUSH: f32 = 60.0;
 /// Seconds between bites of heat.
 const HEAT_TICK: f32 = 0.5;
 
@@ -252,10 +280,10 @@ struct Dose {
     /// Toward the star, in the world and in the ship's own frame.
     sun: Vec2,
     sun_local: Vec2,
-    wave: bool,
+    plasma: bool,
 }
 
-/// Burn ships in the heat, and hit the ones a crest goes over. Every ship,
+/// Burn ships in the heat, and the ones a cloud goes over. Every ship,
 /// not only yours: whoever follows you down there burns too.
 #[allow(clippy::too_many_arguments)]
 pub fn sun_hurts(
@@ -270,13 +298,14 @@ pub fn sun_hurts(
     mut death: ResMut<crate::resources::DeathCause>,
     mut out: (MessageWriter<HullBreached>, MessageWriter<RoomDepressurized>, MessageWriter<ShipDamaged>, MessageWriter<ShowNotification>),
     mut commands: Commands,
-    // (heat tick, seconds to the next warning)
-    mut clock: Local<(f32, f32)>,
+    // (tick, seconds to the next heat warning, and to the next plasma one)
+    mut clock: Local<(f32, f32, f32)>,
 ) {
     let dt = time.delta_secs();
     weather.flash = (weather.flash - dt * 0.8).max(0.0);
     weather.heat = 0.0;
     clock.1 -= dt;
+    clock.2 -= dt;
     clock.0 += dt;
     let burns = clock.0 >= HEAT_TICK;
     if burns {
@@ -293,26 +322,22 @@ pub fn sun_hurts(
             let up = off / dist;
             let heat = heat_at(dist, body.radius);
             let mut bite = if burns { heat * HEAT_PER_S * HEAT_TICK } else { 0.0 };
-            let mut wave = 0.0f32;
+            let mut plasma = 0.0f32;
             if weather.star == Some(sun) {
-                let alt = dist / body.radius - 1.0;
                 for e in &weather.live {
-                    let before = Eruption { t: e.t - dt, ..*e };
-                    for k in 0..CRESTS {
-                        let was = before.crest(up.to_angle(), k).unwrap_or(0.0);
-                        if e.crest(up.to_angle(), k).is_some_and(|now| was < alt && now >= alt) {
-                            wave = wave.max(e.force(alt, k));
-                        }
+                    let thick = e.plasma(off / body.radius);
+                    if thick > 0.0 {
+                        plasma = plasma.max(thick);
+                        velocity.0 += Vec2::from_angle(e.angle) * PLASMA_PUSH * thick * dt;
                     }
                 }
             }
-            if wave > 0.0 {
-                bite += wave * WAVE_BITE;
-                velocity.0 += up * WAVE_PUSH * wave;
+            if burns {
+                bite += plasma * PLASMA_PER_S * HEAT_TICK;
             }
             if yours {
                 weather.heat = heat;
-                weather.flash = weather.flash.max(wave);
+                weather.flash = weather.flash.max(plasma);
                 if heat > 0.0 && clock.1 <= 0.0 {
                     clock.1 = 7.0;
                     out.3.write(ShowNotification {
@@ -324,7 +349,7 @@ pub fn sun_hurts(
             }
             if bite > 0.0 {
                 let turned = tf.rotation.inverse() * (-up).extend(0.0);
-                doses.push(Dose { ship, yours, bite, sun: -up, sun_local: turned.truncate().normalize_or(Vec2::X), wave: wave > 0.0 });
+                doses.push(Dose { ship, yours, bite, sun: -up, sun_local: turned.truncate().normalize_or(Vec2::X), plasma: plasma > 0.0 });
             }
         }
     }
@@ -367,16 +392,19 @@ pub fn sun_hurts(
         }
         if dose.yours && lost > 0.0 {
             death.last_damage = Some(("the heat of the sun".to_string(), time.elapsed_secs_f64()));
-            if dose.wave {
+            if dose.plasma {
                 out.2.write(ShipDamaged { source: DamageSource::Sun, amount: lost, position: hot.first().copied(), direction: Some(dose.sun), applied: true });
-                out.3.write(ShowNotification {
-                    message: "Solar eruption: the wave is breaking over the hull!".into(),
-                    notification_type: NotificationType::Danger,
-                    duration: 3.0,
-                });
+                if clock.2 <= 0.0 {
+                    clock.2 = 20.0;
+                    out.3.write(ShowNotification {
+                        message: "You're in the ejection: the plasma is burning the hull. Get out to the side.".into(),
+                        notification_type: NotificationType::Danger,
+                        duration: 5.0,
+                    });
+                }
             }
         }
-        commands.queue(crate::vfx::fire_light::Flares(crate::vfx::fire_light::scorching(&hot, -dose.sun, dose.wave, &mut rng)));
+        commands.queue(crate::vfx::fire_light::Flares(crate::vfx::fire_light::scorching(&hot, -dose.sun, dose.plasma, &mut rng)));
     }
 }
 
@@ -409,23 +437,49 @@ mod tests {
         assert_eq!(share[at], 1.0);
     }
 
+    /// It goes out one way, swelling, and is gone at the end of its reach. A
+    /// ship beside its path, or on the other side of the star, is never in it.
     #[test]
-    fn an_eruptions_crests_go_out_in_turn_and_die_at_their_reach() {
-        let mut e = Eruption { angle: 3.0, half_width: 0.5, strength: 1.0, t: -1.0 };
-        assert_eq!(e.crest(3.0, 0), None, "it left before it let go");
-        e.t = RUNS_FOR * 0.5;
-        let at: Vec<f32> = (0..CRESTS).map(|k| e.crest(3.0, k).unwrap()).collect();
-        assert!(at[0] > at[1] && at[1] > at[2], "{at:?}");
-        // Off to the side, nothing; across the wrap of the circle, still there.
-        assert_eq!(e.crest(3.0 + 0.6, 0), None);
-        assert!(e.crest(3.0 + 0.3 - std::f32::consts::TAU, 0).is_some());
-        assert!(e.force(0.05, 0) > e.force(0.3, 0));
-        assert_eq!(e.force(WAVE_REACH, 0), 0.0);
-        e.t = RUNS_FOR * 1.01;
-        assert_eq!(e.crest(3.0, 0), None);
-        assert!(!e.over(), "its last crests are still running");
-        e.t = RUNS_FOR * 1.4;
-        assert!(e.over());
+    fn an_ejection_is_a_cloud_that_swells_and_goes_one_way() {
+        let mut e = Eruption { angle: 3.0, half_width: 0.25, strength: 1.0, t: -1.0 };
+        let on = |bearing: f32, alt: f32| Vec2::from_angle(bearing) * (1.0 + alt);
+        assert!(e.cloud().is_none(), "it left before it tore loose");
+        let mut last: Option<Plasma> = None;
+        let mut hit = 0;
+        for step in 1..34 {
+            e.t = step as f32;
+            let cloud = e.cloud().unwrap();
+            assert!(cloud.middle + cloud.half_length <= WAVE_REACH + 1e-4, "it outran its reach");
+            if let Some(last) = last {
+                assert!(cloud.middle > last.middle && cloud.half_width > last.half_width);
+            }
+            last = Some(cloud);
+            hit += usize::from(e.plasma(on(3.0, 0.2)) > 0.0);
+            // To either side of it (across the wrap of the circle), and behind.
+            for bearing in [3.0 + 0.4, 3.0 - 0.4, 3.0 + 0.4 - std::f32::consts::TAU, 0.0] {
+                assert_eq!(e.plasma(on(bearing, 0.2)), 0.0);
+            }
+            assert_eq!(e.plasma(on(3.0, WAVE_REACH + 0.001)), 0.0);
+        }
+        assert!((8..26).contains(&hit), "over a ship in its way for {hit} s");
+        assert!(e.plasma(on(3.0, last.unwrap().middle)) < 0.1, "it stops dead instead of thinning out");
+        e.t = RUNS_FOR;
+        assert!(e.over() && e.cloud().is_none());
+    }
+
+    /// A ship that sees it building and flies across its path is out before
+    /// it comes, in the slowest thing you'd take there.
+    #[test]
+    fn there_is_time_to_get_out_of_the_way() {
+        let radius = 120_000.0;
+        let e = Eruption { angle: 0.0, half_width: 0.30, strength: 1.0, t: -BUILDS_FOR };
+        assert!(e.heads_for(Vec2::new(1.3, 0.1)) && !e.heads_for(Vec2::new(-1.3, 0.1)) && !e.heads_for(Vec2::new(1.3, 0.5)));
+        // From the middle of its path, well up in the heat's edge.
+        let arrives = (0..340).map(|i| i as f32 * 0.1).find(|t| Eruption { t: *t, ..e }.plasma(Vec2::new(1.36, 0.0)) > 0.0).unwrap();
+        let wide = Eruption { t: arrives, ..e }.cloud().unwrap().half_width * radius;
+        let speed = wide / (BUILDS_FOR + arrives);
+        eprintln!("{:.0} s of warning, {:.0} km to clear: {speed:.0} u/s", BUILDS_FOR + arrives, wide / 1000.0);
+        assert!(speed < 900.0, "nobody gets clear at {speed:.0} u/s");
     }
 
     /// Run the real system: your ship in the heat loses plate on the near
@@ -460,9 +514,9 @@ mod tests {
             })
             .collect();
         if erupting {
-            app.world_mut().resource_mut::<SolarWeather>().live = vec![Eruption { angle: 0.0, half_width: 0.5, strength: 1.0, t: 0.0 }];
+            app.world_mut().resource_mut::<SolarWeather>().live = vec![Eruption { angle: 0.0, half_width: 0.25, strength: 1.0, t: 0.0 }];
         }
-        for _ in 0..600 {
+        for _ in 0..680 {
             let dt = std::time::Duration::from_millis(50);
             app.world_mut().resource_mut::<Time>().advance_by(dt);
             for e in &mut app.world_mut().resource_mut::<SolarWeather>().live {
@@ -484,8 +538,8 @@ mod tests {
     }
 
     #[test]
-    fn a_wave_hits_a_ship_it_passes_and_throws_it_out() {
-        // Past the heat, inside the waves' reach.
+    fn an_ejection_burns_a_ship_it_goes_over_and_shoves_it_out() {
+        // Past the heat, inside an ejection's reach.
         let (left, pushed) = burn(120_000.0 * 1.38, true, false);
         assert!(left[0] < 95.0 && left[0] > 50.0, "{left:?}");
         assert!(pushed > 10.0, "pushed {pushed}");

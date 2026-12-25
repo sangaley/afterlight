@@ -87,6 +87,18 @@ pub fn apply_gravity_to_velocity(
     }
 }
 
+/// AFTERLIGHT_TEST_PULL=<x>,<y> (testing): a steady pull on your ship as well,
+/// in u/s², the way a star's would be, wherever it is.
+fn test_pull() -> Vec2 {
+    static PULL: std::sync::OnceLock<Vec2> = std::sync::OnceLock::new();
+    *PULL.get_or_init(|| {
+        std::env::var("AFTERLIGHT_TEST_PULL")
+            .ok()
+            .and_then(|v| v.split_once(',').and_then(|(x, y)| Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))))
+            .unwrap_or(Vec2::ZERO)
+    })
+}
+
 /// Apply gravity to the ship — integrates with existing movement system.
 /// Also fires GravityWarning events when pull is significant.
 pub fn apply_gravity_to_ship(
@@ -96,16 +108,22 @@ pub fn apply_gravity_to_ship(
     mut notifications: MessageWriter<ShowNotification>,
     well_query: Query<(Entity, &Transform, &GravityWell)>,
     ship_transform_query: Query<&Transform, With<Ship>>,
+    helm: Option<Res<crate::ship::keep_range::KeepRange>>,
     mut warned_light: Local<bool>,
     mut warned_heavy: Local<bool>,
 ) {
     let dt = time.delta_secs();
+    // Made fast to a wreck, which no star pulls, it goes nowhere either.
+    if helm.is_some_and(|h| h.line.is_some()) {
+        return;
+    }
 
     let Ok((gravity_force, mut velocity, physics)) = ship_query.single_mut() else {
         return;
     };
 
-    let force_magnitude = gravity_force.0.length();
+    let pull = gravity_force.0 + test_pull();
+    let force_magnitude = pull.length();
 
     // The field is already an acceleration -- see apply_gravity_to_velocity.
     // Dividing by `physics.mass` (1200 for the starter) made the pull about
@@ -113,7 +131,7 @@ pub fn apply_gravity_to_ship(
     // against 180 u/s² of thrust, which is why flying past a star felt like
     // nothing. The mass still matters for thrust, where it should.
     let _ = physics;
-    velocity.0 += gravity_force.0 * dt;
+    velocity.0 += pull * dt;
 
     // Warn player when gravity is pulling them. Thresholds are in u/s² against
     // the starter's ~180 of thrust: a noticeable tug, then most of your engines.

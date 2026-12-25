@@ -19,7 +19,7 @@ use bevy::prelude::*;
 use super::theme::{ThemeColors as C, ThemeFonts as F};
 use super::{
     format_range_km, warp_dash_arrival_buffer, warp_dash_charge_time, warp_dash_fuel_cost,
-    warp_key_pressed, MapOverlay, PendingWarpTarget,
+    warp_key_pressed, MapOverlay, PendingWarpTarget, WarpGo,
 };
 use crate::ai_ship::components::{
     faction_display_name, faction_map_color, AiShip, AiShipType, BountyTarget, SimBehavior, WorldSimulation,
@@ -328,6 +328,8 @@ struct Scene {
     marks_here: Vec<(Vec2, String)>,
     /// The course set: the galaxy position of each jump still to make.
     route: Vec<Vec2>,
+    /// At a berth: going means launching first.
+    docked: bool,
 }
 
 /// Where you are on the map: your system, or open space after a blind jump.
@@ -832,6 +834,7 @@ fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTar
                 (here.frame.to_galaxy(tf.translation.truncate()), words)
             })
             .collect(),
+        docked: world.stations.moored.is_some(),
         route: world.course.hops.iter().filter_map(|h| crate::celestial::warp::target_galaxy_pos(&world.galaxy_map, *h)).collect(),
     }
 }
@@ -1006,6 +1009,8 @@ enum MapButton {
     Pick(MapPick),
     Into(u32),
     Clear,
+    /// Go there: the warp key, as a button.
+    Go,
 }
 
 fn stage_size(window: Option<&Window>, ui_scale: f32) -> Vec2 {
@@ -2192,11 +2197,11 @@ fn jump_block(p: &mut ChildSpawnerCommands, scene: &Scene, to: Vec2) {
     } else {
         fact(p, "Can get back", "No", C::ACCENT_ORANGE);
     }
-    p.spawn(text_bundle(
-        if afford { "Target set. Press G to jump." } else { "Not enough fuel for this jump." },
-        F::BODY_SMALL,
-        if afford { C::ACCENT_GREEN } else { C::ACCENT_RED },
-    ));
+    if afford {
+        panel_button(p, if scene.docked { "Launch and jump   (G)" } else { "Jump   (G)" }, MapButton::Go);
+    } else {
+        p.spawn(text_bundle("Not enough fuel for this jump.", F::BODY_SMALL, C::ACCENT_RED));
+    }
 }
 
 fn dash_block(p: &mut ChildSpawnerCommands, scene: &Scene, to: Vec2) {
@@ -2210,11 +2215,11 @@ fn dash_block(p: &mut ChildSpawnerCommands, scene: &Scene, to: Vec2) {
     fact(p, "Distance", format_range_km(dist), C::TEXT_PRIMARY);
     fact(p, "Fuel", format!("{:.0} of {:.0}", fuel, scene.fuel), if afford { C::TEXT_PRIMARY } else { C::ACCENT_RED });
     fact(p, "Charge", format!("{:.0} s", warp_dash_charge_time(travel)), C::TEXT_PRIMARY);
-    p.spawn(text_bundle(
-        if afford { "Target set. Press G to warp." } else { "Not enough fuel for this dash." },
-        F::BODY_SMALL,
-        if afford { C::ACCENT_GREEN } else { C::ACCENT_RED },
-    ));
+    if afford {
+        panel_button(p, if scene.docked { "Launch and warp   (G)" } else { "Warp   (G)" }, MapButton::Go);
+    } else {
+        p.spawn(text_bundle("Not enough fuel for this dash.", F::BODY_SMALL, C::ACCENT_RED));
+    }
 }
 
 fn go_block(p: &mut ChildSpawnerCommands, scene: &Scene, id: u32, world: Vec2) {
@@ -2522,11 +2527,12 @@ fn open_map(
 fn warp_key_closes_map(
     mut commands: Commands,
     keyboard: Res<ButtonInput<KeyCode>>,
+    go: Res<WarpGo>,
     existing: Query<Entity, With<MapOverlay>>,
     targets: (Res<PendingWarpTarget>, Res<PendingGalaxyWarpTarget>),
     mut virtual_time: ResMut<Time<Virtual>>,
 ) {
-    if !warp_key_pressed(&keyboard) || (targets.0.0.is_none() && targets.1.0.is_none()) {
+    if !(go.0 || warp_key_pressed(&keyboard)) || (targets.0.0.is_none() && targets.1.0.is_none()) {
         return;
     }
     if let Ok(entity) = existing.single() {
@@ -2561,6 +2567,7 @@ fn map_buttons(
     mut dash: ResMut<PendingWarpTarget>,
     mut jump: ResMut<PendingGalaxyWarpTarget>,
     mut virtual_time: ResMut<Time<Virtual>>,
+    mut go: ResMut<WarpGo>,
 ) {
     for (interaction, button, mut background) in &mut buttons {
         let is_list_row = matches!(button, MapButton::Pick(_));
@@ -2598,6 +2605,7 @@ fn map_buttons(
                 }
             }
             MapButton::Clear => set_pick(&mut state, MapPick::Nothing, &mut dash, &mut jump),
+            MapButton::Go => go.0 = true,
         }
         state.paint_dirty = true;
         state.side_dirty = true;
@@ -2907,7 +2915,14 @@ impl Plugin for MapPlugin {
                 .chain()
                 .run_if(in_state(GameState::Exploring).or_else(in_state(GameState::StationDocked))),
         )
-        .add_systems(Update, warp_key_closes_map.run_if(in_state(GameState::Exploring)));
+        .add_systems(
+            Update,
+            warp_key_closes_map
+                .before(super::warp_dash_input)
+                .before(super::warp_from_the_berth)
+                .before(crate::celestial::warp::warp_input_system)
+                .run_if(in_state(GameState::Exploring).or_else(in_state(GameState::StationDocked))),
+        );
     }
 }
 

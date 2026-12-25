@@ -17,12 +17,25 @@ pub const FAR_FROM: f32 = 4.5;
 /// ...and where they're fully there.
 pub const FAR_SOLID: f32 = 7.0;
 
-/// On an enemy ship: its label, and how far its blocks reach from its centre.
+/// On an enemy ship: its label, and the box its blocks fill (ship-local
+/// middle and half size).
 #[derive(Component)]
 pub struct FarView {
     label: Entity,
     measured: Option<LayoutVersion>,
-    reach: f32,
+    middle: Vec2,
+    half: Vec2,
+}
+
+impl FarView {
+    /// Over the top of what is left of the ship, as it lies now. It went over
+    /// the ship's root, as high as its farthest block was away: a wreck with
+    /// one wing left had its name out in empty space, a wing's length off.
+    fn over(&self, gt: &GlobalTransform) -> Vec2 {
+        let turn = gt.rotation().to_euler(EulerRot::ZYX).0;
+        let up = self.half.x * turn.sin().abs() + self.half.y * turn.cos().abs();
+        gt.transform_point(self.middle.extend(0.0)).truncate() + Vec2::new(0.0, up)
+    }
 }
 
 /// A name over a ship, kept upright above it whichever way it turns.
@@ -88,7 +101,7 @@ pub fn attach_far_view(
             FarLabelShadow,
             ChildOf(label),
         ));
-        commands.entity(ship).try_insert(FarView { label, measured: None, reach: 0.0 });
+        commands.entity(ship).try_insert(FarView { label, measured: None, middle: Vec2::ZERO, half: Vec2::ZERO });
     }
 }
 
@@ -149,12 +162,16 @@ pub fn measure_far_view(mut ships: Query<(&mut FarView, &ShipGrid, &LayoutVersio
         if view.measured == Some(*version) {
             continue;
         }
-        let reach = grid
-            .cells
-            .keys()
-            .map(|c| crate::building::grid_to_local(*c).length())
-            .fold(0.0f32, f32::max);
-        view.reach = reach + crate::building::GRID_SIZE * 0.5;
+        let (mut low, mut high) = (Vec2::MAX, Vec2::MIN);
+        for c in grid.cells.keys() {
+            let at = crate::building::grid_to_local(*c);
+            low = low.min(at);
+            high = high.max(at);
+        }
+        if low.x <= high.x {
+            view.middle = (low + high) * 0.5;
+            view.half = (high - low) * 0.5 + Vec2::splat(crate::building::GRID_SIZE * 0.5);
+        }
         view.measured = Some(*version);
     }
 }
@@ -184,7 +201,7 @@ pub fn show_far_view(
             *vis = want;
         }
         colour.0.set_alpha(alpha);
-        let at = gt.translation().truncate() + Vec2::new(0.0, view.reach + lift);
+        let at = view.over(gt) + Vec2::new(0.0, lift);
         t.translation = at.extend(t.translation.z);
     }
 }
@@ -209,6 +226,17 @@ mod tests {
         assert_eq!(far_alpha(FAR_FROM), 0.0);
         assert_eq!(far_alpha(FAR_SOLID), 1.0);
         assert!(far_alpha(5.7) > 0.0 && far_alpha(5.7) < 1.0);
+    }
+
+    /// Half a ship, turned on its side: the label is over the half that's
+    /// there, not over where the whole ship's middle was.
+    #[test]
+    fn a_wreck_s_label_is_over_what_is_left_of_it() {
+        let view = FarView { label: Entity::PLACEHOLDER, measured: None, middle: Vec2::new(-1_000.0, 0.0), half: Vec2::new(400.0, 100.0) };
+        let level = GlobalTransform::from_translation(Vec3::new(5_000.0, 0.0, 0.0));
+        assert!(view.over(&level).distance(Vec2::new(4_000.0, 100.0)) < 1.0);
+        let on_end = GlobalTransform::from(Transform::from_xyz(5_000.0, 0.0, 0.0).with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)));
+        assert!(view.over(&on_end).distance(Vec2::new(5_000.0, -600.0)) < 1.0, "{}", view.over(&on_end));
     }
 
     #[test]

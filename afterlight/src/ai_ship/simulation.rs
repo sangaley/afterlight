@@ -544,6 +544,18 @@ pub const REFILL_EVERY: f32 = 300.0;
 const REFILL_BELOW: f32 = 0.75;
 /// A boss killed in its haunt is gone this long before another comes.
 const BOSS_RETURNS: f32 = 1_800.0;
+/// How often a neighbour with nobody left in a system near Haven sends
+/// raiders back over the border, as a share of the looks (REFILL_EVERY): one
+/// in three, so about every quarter of an hour. It was every look, and clearing
+/// them out bought a new player five minutes.
+const RAIDS_NEAR_HOME: f64 = 1.0 / 3.0;
+
+/// Near enough to Haven that whoever is here is likely still finding their
+/// feet.
+fn near_home(system: &crate::celestial::resources::StarSystemDef) -> bool {
+    system.galaxy_pos.length() < crate::celestial::galaxy::GALAXY_RADIUS * 0.35
+}
+
 /// A dead ship's `fuel` counts down by 0.01 a tick (2 s) from wherever it
 /// was. At this it is struck off (a fleet lost with all hands, a ship
 /// flying alone)...
@@ -635,7 +647,11 @@ pub fn refill_system(
             return Some(format!("{:?} sends a {:?} of {n} to {} ({here} of {target} left)", owner, kind, system.name));
         }
     }
-    // A neighbour with nobody left here sends a patrol or raiders back.
+    // A neighbour with nobody left here sends a patrol or raiders back: less
+    // often near Haven.
+    if near_home(system) && !rng.gen_bool(RAIDS_NEAR_HOME) {
+        return None;
+    }
     for neighbour in crate::celestial::territory::border_factions(galaxy, system.id) {
         if !living(sim, neighbour).is_empty() {
             continue;
@@ -2614,6 +2630,38 @@ mod population_tests {
         let taken = taken.clone();
         assert_eq!(refill_system(&mut sim, &galaxy, &taken, None, &mut rng), None);
         assert_eq!(refill_system(&mut sim, &galaxy, &galaxy.systems[0], None, &mut rng), None);
+    }
+
+    /// Clear the raiders out near Haven and they're a while coming back; far
+    /// out they come at the next look.
+    #[test]
+    fn raiders_are_slower_back_near_haven() {
+        let mut rng = rand::thread_rng();
+        let (mut near, mut far) = ((0, 0), (0, 0));
+        for seed in [42, 7, 1_234] {
+            let galaxy = crate::celestial::galaxy::generate_galaxy_map(seed);
+            for system in &galaxy.systems {
+                let neighbours = crate::celestial::territory::border_factions(&galaxy, system.id);
+                if neighbours.is_empty() || safe_harbour(system) || crate::narrative::front::is_taken(system) || system.haunt.is_some() {
+                    continue;
+                }
+                let mut sim = WorldSimulation::default();
+                ensure_system_population(&mut sim, &galaxy, system.id);
+                let count = if near_home(system) { &mut near } else { &mut far };
+                for _ in 0..30 {
+                    let theirs: Vec<u32> = sim.fleets.iter().filter(|f| neighbours.contains(&f.faction)).map(|f| f.id).collect();
+                    for id in theirs {
+                        sim.remove_fleet(id);
+                    }
+                    count.1 += 1;
+                    count.0 += usize::from(refill_system(&mut sim, &galaxy, system, None, &mut rng).is_some_and(|w| w.contains("across the border")));
+                }
+            }
+        }
+        eprintln!("raids sent, of looks: near Haven {near:?}, far out {far:?}");
+        assert!(near.1 >= 90 && far.1 >= 90, "nothing to compare: {near:?} {far:?}");
+        let share = |(sent, looks): (usize, usize)| sent as f32 / looks as f32;
+        assert!(share(near) > 0.1 && share(near) < share(far) * 0.6, "near {near:?}, far {far:?}");
     }
 
     /// Haven is a harbour: what has no business there and can't be seen

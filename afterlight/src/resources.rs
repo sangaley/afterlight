@@ -640,7 +640,7 @@ impl MarketEvents {
 /// Sell price including any active shortage at this station.
 pub fn live_item_price(events: &MarketEvents, station_idx: usize, item: ItemType) -> u32 {
     let terms = events.dock_terms.as_ref().map_or(1.0, |t| t.sell);
-    (shelf_price(events, station_idx, item) * terms).round().max(1.0) as u32
+    (shelf_price(events, station_idx, item) * terms * paid_to_you(item)).round().max(1.0) as u32
 }
 
 /// The station's own sell price with any shortage, before your terms: its
@@ -654,11 +654,19 @@ pub fn shelf_base(station_idx: usize, item: ItemType) -> f32 {
     station_item_price(station_idx, item) as f32
 }
 
+/// What a station pays you, over what the good is worth to it. Hull scrap
+/// comes off a wreck unsorted, and one full hold of it used to sell for four
+/// times what a bounty paid. Traders between stations haul it at the table
+/// price: they need the margin, or the scrap stops moving.
+pub fn paid_to_you(item: ItemType) -> f32 {
+    if item == ItemType::ScrapMetal { 0.8 } else { 1.0 }
+}
+
 /// What `count` of a good fetches at a station, sold one after another:
 /// each one sold is one more on its shelves, and worth a little less to it.
 pub fn sale_value(events: &MarketEvents, station_idx: usize, item: ItemType, count: u32) -> u32 {
     let terms = events.dock_terms.as_ref().map_or(1.0, |t| t.sell);
-    let base = shelf_base(station_idx, item) * events.multiplier(station_idx, item) * terms;
+    let base = shelf_base(station_idx, item) * events.multiplier(station_idx, item) * terms * paid_to_you(item);
     let n = crate::world::economy::normal(station_idx, item);
     let s = events.stock.get(station_idx, item);
     (0..count)
@@ -2313,5 +2321,28 @@ mod save_tests {
         assert_eq!(old.contracts.next_id, 0);
         assert_eq!(old.reputation.navy, crate::contracts::FactionReputation::default().navy);
         assert_eq!(old.galaxy_time, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod scrap_pay_tests {
+    use super::*;
+
+    /// Hull scrap pays you less than it's worth to the station, on the price
+    /// shown and on the sale alike; hauling it from where it's cheap to where
+    /// it's wanted still pays; and nothing else is touched.
+    #[test]
+    fn scrap_pays_you_less_than_the_table() {
+        let market = MarketEvents::default();
+        for station in 1..=8 {
+            let table = shelf_base(station, ItemType::ScrapMetal);
+            let shown = live_item_price(&market, station, ItemType::ScrapMetal);
+            assert_eq!(shown, (table * 0.8).round() as u32);
+            assert_eq!(sale_value(&market, station, ItemType::ScrapMetal, 1), shown);
+            assert_eq!(live_item_price(&market, station, ItemType::Crystal), shelf_base(station, ItemType::Crystal).round() as u32);
+        }
+        let prices = |f: fn(&MarketEvents, usize, ItemType) -> u32| (1..=8).map(move |s| f(&MarketEvents::default(), s, ItemType::ScrapMetal));
+        let (cheapest, dearest) = (prices(live_item_buy_price).min().unwrap(), prices(live_item_price).max().unwrap());
+        assert!(dearest > cheapest, "scrap bought at {cheapest} sells for {dearest} at best");
     }
 }

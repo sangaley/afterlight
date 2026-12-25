@@ -269,7 +269,7 @@ pub fn lightning(from: Vec2, to: Vec2, rng: &mut impl Rng) -> Vec<Flare> {
 }
 
 /// Plates at `hot` cooking in a sun: each glows, and now and then one spits
-/// embers `out`, away from the star. With `wave`, an eruption is breaking over
+/// embers `out`, away from the star. With `wave`, an ejection is going over
 /// them and every one of them flares.
 pub fn scorching(hot: &[Vec2], out: Vec2, wave: bool, rng: &mut impl Rng) -> Vec<Flare> {
     let orange = Vec3::new(1.0, 0.36, 0.08);

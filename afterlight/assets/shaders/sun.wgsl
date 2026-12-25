@@ -1,6 +1,7 @@
 // A sun (vfx::suns): a boiling disc, a corona that streams off it, and its
-// eruptions as crests running outward (celestial::sun::Eruption::crest does
-// the same sum for the damage, so what you see is what hits you).
+// coronal mass ejections: clouds of plasma that tear off one side and swell as
+// they go (celestial::sun::Eruption::cloud does the same sum for the damage,
+// so what you see is what hits you).
 #import bevy_sprite::{
     mesh2d_vertex_output::VertexOutput,
     mesh2d_view_bindings::{view, globals},
@@ -15,7 +16,8 @@ struct Sun {
     // x: the quad's half size in star radii, y: heat's reach, z: waves' reach,
     // w: seed.
     shape: vec4<f32>,
-    // Bearing, half width, progress (below 0 building), strength.
+    // Bearing, half width grown (star radii), progress (below 0 building),
+    // strength.
     eruptions: array<vec4<f32>, 4>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> sun: Sun;
@@ -53,6 +55,87 @@ fn off_angle(a: f32, b: f32) -> f32 {
     return abs(atan2(sin(d), cos(d)));
 }
 
+// A strand of fire `off` its line, `wide` across.
+fn strand(off: f32, wide: f32) -> f32 {
+    let x = off / wide;
+    return exp(-x * x);
+}
+
+// One ejection at `p` (star radii from the middle): its light, and in w how
+// much it hides. The cloud's own frame, `q`, swells with it, so its threads
+// stretch as it goes instead of sliding through it.
+fn ejection(p: vec2<f32>, e: vec4<f32>, base: vec3<f32>, t: f32) -> vec4<f32> {
+    let axis = vec2(cos(e.x), sin(e.x));
+    let along = dot(p, axis) - 1.0;
+    let across = dot(p, vec2(-axis.y, axis.x));
+    if along < -0.12 || along > sun.shape.z * 1.25 || abs(across) > e.y * 1.5 + 0.06 { return vec4(0.0); }
+    let pale = vec3(1.0, 0.92, 0.80);
+    let red = base * vec3(1.0, 0.58, 0.44);
+    let seed = e.x * 11.0 + sun.shape.w * 53.0;
+    var light = vec3(0.0);
+    var hides = 0.0;
+
+    if e.z < 0.0 {
+        // Building: a rope of fire arches up off the edge, taller and
+        // brighter until it goes.
+        let b = 1.0 + e.z;
+        let wob = (billow(vec2(across * 40.0, along * 40.0 - t * 0.5) + seed) - 0.5) * 0.30;
+        for (var k = 0; k < 3; k++) {
+            let f = f32(k);
+            let arch = vec2(across / (0.045 + 0.018 * f), (along + 0.012) / (0.025 + (0.040 + 0.022 * f) * b));
+            light += red * strand(length(arch) - 1.0 + wob, 0.10 + 0.03 * f) * (1.2 - 0.3 * f);
+        }
+        light = light * b * (0.4 + 0.9 * b) + pale * strand(across, 0.05) * exp(-max(along, 0.0) * 70.0) * b * b * 0.8;
+        return vec4(light * e.w, 0.0);
+    }
+
+    let go = e.z;
+    let front = sun.shape.z * go;
+    let back = sun.shape.z * 0.45 * max(go - 0.3, 0.0) / 0.7;
+    let middle = (front + back) * 0.5;
+    let half_long = max((front - back) * 0.5, 0.004);
+    let half_wide = e.y * (0.25 + 0.75 * go);
+    let own = vec2((along - middle) / half_long, across / half_wide);
+    let churn = vec2(billow(own * 1.7 + seed + t * 0.05), billow(own * 1.7 + seed + 31.0 - t * 0.04)) - 0.5;
+    let ragged = vec2(billow(own * 5.0 + seed + 7.0), billow(own * 5.0 + seed + 63.0)) - 0.5;
+    let q = own + churn * 0.40 + ragged * 0.07;
+    let d = length(q);
+    let bearing = atan2(q.y, q.x);
+    let ahead = smoothstep(-0.7, 0.5, q.x);
+
+    // The front: matter piled up and drawn out in threads round the cloud,
+    // with a thin haze pushed ahead of it.
+    let threads = 0.30 + 1.1 * smoothstep(0.38, 0.72, noise(vec2(d * 17.0 + ragged.x * 3.0, bearing * 2.2) + seed));
+    let shell = (strand(d - 0.84, 0.15) * 0.75 + strand(d - 0.62, 0.10) * 0.35) * threads * ahead;
+    let lip = strand(d - 0.94, 0.045) * ahead * (0.35 + 0.65 * threads);
+    let haze = smoothstep(1.35, 0.95, d) * step(0.95, d) * 0.16 * ahead;
+    // Hollow behind that, but for a thin glow.
+    let hollow = (1.0 - smoothstep(0.75, 1.0, d)) * (0.10 + 0.42 * smoothstep(0.38, 0.75, billow(own * 2.6 + churn * 2.0 + seed + 19.0)));
+    // The knot: what the loop was, two strands wound round each other, bowed
+    // forward, torn and lumpy.
+    let bow = (q - vec2(-0.72, 0.0)) / vec2(0.62, 0.52);
+    let turn = atan2(bow.y, bow.x);
+    let wind = sin(turn * 7.0 + seed + t * 0.25) * 0.13;
+    let lumps = 0.35 + 1.1 * smoothstep(0.35, 0.70, noise(vec2(turn * 4.0, length(bow) * 5.0) + seed + 5.0));
+    let rope = (strand(length(bow) - 0.84 - wind, 0.12) + strand(length(bow) - 0.84 + wind, 0.12)) * lumps * smoothstep(-1.0, -0.6, q.x);
+
+    // Its legs, still rooted in the star, that thin and let go.
+    let up = clamp(along / max(middle, 0.001), 0.0, 1.0);
+    let holds = (1.0 - smoothstep(0.40, 0.78, go)) * step(0.0, along) * (1.0 - smoothstep(0.75, 1.0, up));
+    let sway = (billow(vec2(along * 30.0 - t * 0.35, seed)) - 0.5) * 0.030;
+    let spread = mix(0.045, half_wide * 0.80, pow(up, 0.85));
+    let legs = (strand(abs(across + sway) - spread, 0.0035 + 0.009 * up) + 0.5 * strand(abs(across - sway) - spread * 0.72, 0.003 + 0.007 * up)) * holds;
+    // And what it drags out behind it, torn into streaks.
+    let streaks = smoothstep(0.42, 0.78, noise(vec2(across / half_wide * 9.0 + churn.x, along * 9.0 - t * 0.10) + seed));
+    let wake = strand(across, half_wide * 0.55) * step(0.0, along) * (1.0 - smoothstep(middle * 0.8, middle * 1.05 + 0.001, along)) * streaks * 0.30;
+
+    let first = 1.0 + 1.2 * exp(-go * 14.0);
+    let left = e.w * (1.0 - smoothstep(0.75, 1.0, go)) * first;
+    light = base * (shell * 1.25 + haze + lip * 0.55 + wake) + red * (rope * 1.15 + legs * 1.1 + hollow * 0.9) + pale * (lip * 0.25 + shell * shell * 0.40 + rope * rope * 0.30);
+    hides = clamp(shell * 0.55 + rope * 0.6 + hollow * 0.8 + lip * 0.3, 0.0, 0.85);
+    return vec4(light * left, hides * min(left, 1.0));
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let t = globals.time;
@@ -88,11 +171,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let mu = sqrt(max(1.0 - r * r, 0.0));
         heat *= 0.62 + 0.45 * mu;
         heat += exp(-pow((1.0 - r) * 46.0, 2.0)) * 0.5;
-        // Where an eruption is building it burns white.
+        // Where an ejection is building, and where it left, it burns white.
         for (var i = 0; i < 4; i++) {
             let e = sun.eruptions[i];
             if e.w <= 0.0 { continue; }
-            let off = off_angle(angle, e.x) / e.y;
+            let off = off_angle(angle, e.x) / (e.y * 0.9);
             let swell = select(exp(-max(e.z, 0.0) * 5.0), 1.0 + e.z, e.z < 0.0);
             let seethe = 0.65 + 0.7 * noise(km / 7.0 - vec2(cos(e.x), sin(e.x)) * t * 0.9);
             heat += e.w * swell * swell * exp(-off * off * 3.0) * exp(-pow((1.0 - r) * 7.0, 2.0)) * seethe * 1.1;
@@ -127,32 +210,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let up = sin(life * PI);
         light += base * vec3(1.0, 0.72, 0.6) * exp(-bow * bow * 90.0) * up * up * step(hash(vec2(cell, floor(t * 0.013 + hash(vec2(cell, 3.7 + sun.shape.w))))), 0.45) * 0.9 * out;
 
-        // Eruptions: three crests, one behind another, each a hard bright
-        // front with torn fire trailing back from it.
         for (var i = 0; i < 4; i++) {
             let e = sun.eruptions[i];
             if e.w <= 0.0 { continue; }
-            let off = off_angle(angle, e.x) / e.y;
-            if off >= 1.0 { continue; }
-            let side = pow(1.0 - off * off, 0.7);
-            if e.z < 0.0 {
-                // Building: it bulges and flares off the edge.
-                let b = 1.0 + e.z;
-                light += base * e.w * b * b * exp(-off * off * 4.0) * exp(-alt * (60.0 - 38.0 * b)) * (0.6 + 0.9 * wisps) * 1.5 * out;
-                continue;
-            }
-            for (var k = 0; k < 3; k++) {
-                let at = sun.shape.z * e.z * (1.0 - 0.12 * off * off) - f32(k) * 0.07;
-                if at <= 0.0 || at >= sun.shape.z { continue; }
-                let force = e.w * (1.0 - at / sun.shape.z) * select(select(1.0, 0.6, k == 1), 0.35, k == 2);
-                let torn = billow(vec2(angle * 26.0, (alt - at) * 60.0 + t * 0.25) + f32(k) * 13.0);
-                let d = alt - at + (torn - 0.5) * 0.010;
-                let front = exp(-pow(d / 0.0055, 2.0));
-                let tail = select(0.0, exp(d / 0.045) * (0.15 + 0.95 * smoothstep(0.35, 0.75, torn)), d < 0.0);
-                let glow = side * force * out;
-                light += (base * (front * 1.5 + tail * 0.85) + vec3(1.0, 0.92, 0.8) * front * front * 0.8) * glow;
-                cover = max(cover, clamp(front + tail * 0.4, 0.0, 1.0) * glow * 0.6);
-            }
+            let fire = ejection(p, e, base, t);
+            light = light * (1.0 - fire.w * 0.5) + fire.rgb * out;
+            cover = max(cover, fire.w * out);
         }
         // A faint edge where the hull starts to burn.
         light += base * vec3(1.0, 0.5, 0.35) * exp(-pow((alt - sun.shape.y) * 260.0, 2.0)) * 0.05 * (0.5 + 0.5 * step(0.5, fract(angle * 60.0))) * out;

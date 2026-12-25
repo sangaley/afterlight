@@ -433,6 +433,12 @@ impl Docking {
     pub fn busy(&self) -> bool {
         self.run.is_some()
     }
+
+    /// The station is bringing the ship in, or has it held outside: no
+    /// leaving by the drive. On the way out there is (`warp_cuts_loose`).
+    pub fn bringing_in(&self) -> bool {
+        self.run.as_ref().is_some_and(Run::docking_in)
+    }
 }
 
 /// A point on a cubic.
@@ -722,6 +728,7 @@ pub fn run_docking(
     mut walkway: Query<(Entity, &mut Sprite, &mut Transform), (With<PlayerWalkway>, Without<Ship>, Without<LaneLight>)>,
     notes: Query<Entity, With<TrafficNote>>,
     anchors: Query<&Transform, (With<crate::diplomacy::stations::StationAnchor>, Without<Ship>, Without<LaneLight>, Without<PlayerWalkway>)>,
+    spooling: Query<(), (With<Ship>, Or<(With<crate::celestial::components::WarpCharging>, With<crate::ui::MapWarpCharging>)>)>,
 ) {
     let Some(run) = docking.run.as_mut() else { return };
     let Ok((mut tf, mut vel, mut physics)) = ship.single_mut() else { return };
@@ -759,8 +766,9 @@ pub fn run_docking(
         run.angle = physics.rotation;
         run.vel = if run.docking_in() { vel.0 } else { Vec2::ZERO };
     }
-    // F skips the rest.
-    let skip = keyboard.just_pressed(KeyCode::KeyF) && run.clock > 0.1;
+    // F skips the rest, and so does the drive spooling up on the way out:
+    // the station lets go of a ship that is about to jump.
+    let skip = (keyboard.just_pressed(KeyCode::KeyF) && run.clock > 0.1) || (!run.docking_in() && !spooling.is_empty());
     let step = if skip {
         if run.docking_in() { Step::Docked } else { Step::Clear }
     } else {
@@ -871,6 +879,26 @@ pub fn run_docking(
         commands.entity(e).despawn();
     }
     docking.run = None;
+}
+
+/// The ship has jumped to another system: whatever station was handling it is
+/// behind it. The sequence used to carry on -- every system numbers its
+/// stations the same, so it found "its" station in the new one -- and put the
+/// ship back at the old berth's coordinates, 1,700 km from anything, with the
+/// jump's fuel gone.
+pub fn left_behind(
+    mut commands: Commands,
+    mut jumped: MessageReader<crate::celestial::events::WarpJumpCompleted>,
+    mut docking: ResMut<Docking>,
+    put_up: Query<Entity, Or<(With<LaneLight>, With<PlayerWalkway>, With<TrafficNote>)>>,
+) {
+    if jumped.read().count() == 0 {
+        return;
+    }
+    *docking = Docking::default();
+    for e in &put_up {
+        commands.entity(e).despawn();
+    }
 }
 
 /// A lane light: `order` 0 at the gate, in toward the berth; `side` +1 or -1.
@@ -1015,7 +1043,8 @@ impl Plugin for DockingPlugin {
             .add_systems(Update, hold_player_berth)
             .add_systems(
                 PostUpdate,
-                run_docking
+                (left_behind, run_docking)
+                    .chain()
                     .before(bevy::transform::TransformSystems::Propagate)
                     // A starport has been moved with its planet first.
                     .after(crate::diplomacy::stations::hold_anchored)
@@ -1027,6 +1056,63 @@ impl Plugin for DockingPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn casting_off() -> Docking {
+        let mut docking = Docking::default();
+        let east = crate::world::berths::east_lane(14_000.0, 1_200.0);
+        let settings = crate::ui::menu_buttons::GameSettings::default();
+        assert!(begin_docking(&mut docking, &settings, 0, Vec2::ZERO, &east, 22_000.0, Vec2::new(30_000.0, 0.0), 0.0, 1_200.0, String::new()));
+        docking.run.as_mut().unwrap().leg = Leg::CastOff;
+        docking
+    }
+
+    /// The ship jumps with the station still pushing it out: it stays where
+    /// the jump put it. The next system has a station of the same number, and
+    /// the run went on from the old one's berth: the ship was put back at
+    /// that spot, 1,700 km from anything, with no fuel left.
+    #[test]
+    fn a_jump_leaves_the_station_behind() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(casting_off())
+            .insert_resource(SystemStations {
+                sites: vec![super::super::home_base::StationSite { index: 0, system_id: 0, pos: Vec2::ZERO, name: "Haven".into(), kind: crate::world::station_types::StationType::TradeHub }],
+                ..default()
+            })
+            .add_message::<crate::celestial::events::WarpJumpCompleted>()
+            .add_systems(Update, (left_behind, run_docking).chain());
+        let landed = Vec3::new(900_000.0, 50_000.0, 0.0);
+        let ship = app.world_mut().spawn((Ship, Transform::from_translation(landed), Velocity(Vec2::ZERO), ShipPhysics::default())).id();
+        app.world_mut().write_message(crate::celestial::events::WarpJumpCompleted { system_id: Some(4) });
+        for _ in 0..5 {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+            app.update();
+        }
+        assert!(!app.world().resource::<Docking>().busy());
+        assert_eq!(app.world().get::<Transform>(ship).unwrap().translation, landed, "dragged back to the old berth");
+    }
+
+    /// On the way out, the drive spooling up is the station letting go.
+    #[test]
+    fn charging_a_jump_ends_the_cast_off() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(casting_off())
+            .insert_resource(SystemStations {
+                sites: vec![super::super::home_base::StationSite { index: 0, system_id: 0, pos: Vec2::ZERO, name: "Haven".into(), kind: crate::world::station_types::StationType::TradeHub }],
+                ..default()
+            })
+            .add_systems(Update, run_docking);
+        let ship = app.world_mut().spawn((Ship, Transform::from_xyz(16_000.0, 0.0, 0.0), Velocity(Vec2::ZERO), ShipPhysics::default())).id();
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        assert!(app.world().resource::<Docking>().busy(), "let go for nothing");
+        app.world_mut().entity_mut(ship).insert(crate::ui::MapWarpCharging { charge_timer: Timer::from_seconds(3.0, TimerMode::Once), target_pos: Vec2::ZERO, fuel_cost: 0.0 });
+        app.update();
+        assert!(!app.world().resource::<Docking>().busy());
+    }
 
     /// A run at a station that moves is flown in the station's own frame:
     /// stepped the same as one at a station that stands still, and carried

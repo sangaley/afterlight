@@ -131,6 +131,34 @@ fn arrive_factor(dist: f32, max_speed: f32, settle: bool, engaging: bool) -> f32
 /// Room a ship in a fight keeps between its hull and any other.
 const KEEP_CLEAR: f32 = 700.0;
 
+/// The nearest a ship that holds its range comes to its target, hull to hull.
+/// 600 had small ships sitting under the player's guns.
+const CLOSEST: f32 = 1_100.0;
+
+/// How far past its target's hull a rammer goes before it turns to come again.
+const PEEL_OUT: f32 = 2_800.0;
+/// ...and the longest it takes about it, in seconds.
+const PEEL_FOR: f32 = 6.0;
+/// This near the target's hull (their edges apart), a rammer has struck.
+const STRUCK_AT: f32 = 120.0;
+
+/// Where a rammer that has struck its target goes: on out past it, the way it
+/// was already going, off to one side. None while it is still coming in, and
+/// again once it is out there or has had its time.
+fn peel_off(now: Option<(Vec2, f32)>, pos: Vec2, own_radius: f32, velocity: Vec2, target: Option<(Vec2, f32)>, bits: u64, dt: f32) -> Option<(Vec2, f32)> {
+    let (center, radius) = target?;
+    if let Some((out, left)) = now {
+        let left = left - dt;
+        return (left > 0.0 && pos.distance(out) > own_radius + 400.0).then_some((out, left));
+    }
+    if pos.distance(center) > radius + own_radius + STRUCK_AT {
+        return None;
+    }
+    let away = (pos - center).normalize_or(Vec2::X);
+    let along = away.perp() * if velocity.length() > 20.0 { away.perp_dot(velocity).signum() } else if bits & 1 == 0 { 1.0 } else { -1.0 };
+    Some((center + (away + along * 0.8).normalize() * (radius + own_radius + PEEL_OUT), PEEL_FOR))
+}
+
 /// Which way, and how hard (0..1), a hull at `at` should ease off the others
 /// crowding it: away from each one closer than both radii plus KEEP_CLEAR,
 /// the harder the deeper it's in.
@@ -504,6 +532,17 @@ pub fn ai_ship_movement_system(
                 }
                 _ => destination,
             };
+            // A rammer comes in, strikes, and goes out past you to come round
+            // again. It used to lean on the hull from then on, small ships
+            // most of all, where few guns could be brought to bear on it.
+            let destination = if *behavior == AiShipBehavior::Engaging && fighting_band(*ship_type).is_none() {
+                let theirs = target.and_then(|t| t.entity).and_then(|e| field.hulls.get(&e)).map(|h| (h.pos, h.radius));
+                nav.peel = peel_off(nav.peel, pos, own_radius, velocity.0, theirs, _entity.to_bits(), dt);
+                nav.peel.map_or(destination, |(out, _)| out)
+            } else {
+                nav.peel = None;
+                destination
+            };
             // Drive damage skews the perceived heading — the ship weaves
             // toward where its broken engines are dragging it.
             let to_dest = Vec2::from_angle(wobble_angle).rotate(destination - pos);
@@ -562,7 +601,7 @@ pub fn ai_ship_movement_system(
             let enemy = target.and_then(|t| t.entity).and_then(|e| field.hulls.get(&e));
             let (standoff, floor, ceiling, closing, backing) = if standoff > 0.0 {
                 let target_r = target_reach(target, &hulls);
-                let floor = own_radius + target_r + 600.0;
+                let floor = own_radius + target_r + CLOSEST;
                 let ceiling = if max_weapon_range > 0.0 { max_weapon_range * 0.95 + target_r } else { f32::MAX };
                 let (hold, closing, backing) = super::awareness::plan_range(
                     tactic, standoff + target_r, max_weapon_range, enemy.map_or(0.0, |e| e.reach),
@@ -1011,6 +1050,32 @@ mod heading_tests {
         assert!(along_the_line(Vec2::new(0.8, 0.0), toward).length() < 1e-6);
         let side = along_the_line(Vec2::new(0.5, 0.5), toward);
         assert!(side.x.abs() < 1e-6 && (side.y - 0.5).abs() < 1e-6, "{side}");
+    }
+
+    /// A rammer strikes, goes out past its target, and comes in again: over a
+    /// minute it is in contact only a small part of the time, but it does
+    /// keep coming.
+    #[test]
+    fn a_rammer_breaks_off_and_comes_again() {
+        let (target, own, dt) = ((Vec2::ZERO, 1_100.0), 300.0, 1.0 / 30.0);
+        let (mut pos, mut vel, mut peel) = (Vec2::new(6_000.0, 0.0), Vec2::ZERO, None);
+        let (mut touching, mut strikes, mut was) = (0, 0, false);
+        for _ in 0..(60.0 / dt) as usize {
+            peel = peel_off(peel, pos, own, vel, Some(target), 7, dt);
+            let aim = peel.map_or(target.0, |(out, _)| out);
+            vel = vel.lerp((aim - pos).normalize_or_zero() * 900.0, 1.0 - (-6.0 * dt).exp());
+            pos += vel * dt;
+            // Hulls don't pass through one another.
+            if pos.length() < target.1 + own {
+                pos = pos.normalize_or(Vec2::X) * (target.1 + own);
+            }
+            let close = pos.length() < target.1 + own + STRUCK_AT;
+            touching += close as usize;
+            strikes += (close && !was) as usize;
+            was = close;
+        }
+        assert!(strikes >= 5, "came in {strikes} times in a minute");
+        assert!((touching as f32 * dt) < 12.0, "leaned on it for {} s of a minute", touching as f32 * dt);
     }
 
     #[test]

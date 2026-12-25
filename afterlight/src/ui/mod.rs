@@ -297,6 +297,8 @@ impl Plugin for UiPlugin {
                     execute_warp_dash,
                 ).run_if(in_state(GameState::Exploring)),
             )
+            .init_resource::<WarpGo>()
+            .add_systems(Update, warp_from_the_berth.run_if(in_state(GameState::StationDocked)))
             // Build UI: ghost preview
             .add_systems(OnEnter(BuildState::Placing), build_ui::spawn_build_ghost)
             .add_systems(OnExit(BuildState::Placing), build_ui::despawn_build_ghost)
@@ -2801,6 +2803,40 @@ pub(crate) fn warp_key_pressed(keyboard: &ButtonInput<KeyCode>) -> bool {
     keyboard.any_just_pressed([KeyCode::KeyG, KeyCode::KeyV])
 }
 
+/// The warp asked for by something other than the key: the map's button, or
+/// the key pressed at a berth, which launches first. The drive takes it as
+/// soon as the ship is out.
+#[derive(Resource, Default)]
+pub struct WarpGo(pub bool);
+
+/// Going, from a berth: the ship launches and the drive takes it from there.
+/// The map told you "press G to jump" while you were docked, and the key did
+/// nothing at all.
+fn warp_from_the_berth(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut go: ResMut<WarpGo>,
+    targets: (Res<PendingWarpTarget>, Res<crate::celestial::resources::PendingGalaxyWarpTarget>),
+    build: Res<State<BuildState>>,
+    mut next: ResMut<NextState<GameState>>,
+    mut notifications: MessageWriter<ShowNotification>,
+) {
+    // G opens a part's settings in the builder.
+    if *build.get() != BuildState::Inactive {
+        go.0 = false;
+        return;
+    }
+    if !(go.0 || warp_key_pressed(&keyboard)) || (targets.0.0.is_none() && targets.1.0.is_none()) {
+        return;
+    }
+    go.0 = true;
+    next.set(GameState::Exploring);
+    notifications.write(ShowNotification {
+        message: "Launching for the jump.".into(),
+        notification_type: NotificationType::Info,
+        duration: 2.5,
+    });
+}
+
 /// The warp key, dashing within the system: toward the destination clicked on
 /// the system map, or failing that whatever is targeted. Press to start the
 /// charge, press again to cancel -- the same as a jump between stars, which
@@ -2818,9 +2854,14 @@ fn warp_dash_input(
     target_pos_query: Query<&GlobalTransform>,
     fuel_state: Res<FuelState>,
     docking: Option<Res<crate::world::docking::Docking>>,
+    mut go: ResMut<WarpGo>,
     mut notifications: MessageWriter<ShowNotification>,
 ) {
-    if warp_key_pressed(&keyboard) {
+    let asked = go.0 && pending_galaxy.0.is_none();
+    if asked {
+        go.0 = false;
+    }
+    if warp_key_pressed(&keyboard) || asked {
         if let Ok((entity, charging)) = charging_query.single() {
             if !charging.charge_timer.is_finished() {
                 commands.entity(entity).remove::<MapWarpCharging>();
@@ -2838,11 +2879,12 @@ fn warp_dash_input(
         }
         let ship_pos = transform.translation.truncate();
 
-        // The station has the ship and is flying it (world::docking): a dash
-        // now would be undone the same frame, and its fuel gone.
-        if docking.as_ref().is_some_and(|d| d.busy()) {
+        // The station has the ship and is flying it in (world::docking): a
+        // dash now would be undone the same frame, and its fuel gone. On the
+        // way out, the station lets go of it.
+        if docking.as_ref().is_some_and(|d| d.bringing_in()) {
             notifications.write(ShowNotification {
-                message: "No warp dash while the station has the ship - F skips the rest of it.".into(),
+                message: "No warp dash while the station brings the ship in - F skips to the berth.".into(),
                 notification_type: NotificationType::Warning,
                 duration: 3.0,
             });
@@ -2944,6 +2986,15 @@ fn dash_arrival_clear_of_bodies(target: Vec2, ship_radius: f32, bodies: &[(Vec2,
     point
 }
 
+/// Where a dash that would end in amongst a station comes out instead: off it,
+/// in its docking lane, as a jump does. Picking a station on the map aims at
+/// its middle and the drive stops a few kilometres short, which is between its
+/// arms, on top of whoever is moored there. None for anywhere else.
+fn station_landing(target: Vec2, ship_radius: f32, sites: &[crate::world::home_base::StationSite]) -> Option<Vec2> {
+    let site = sites.iter().find(|s| target.distance(s.pos) < crate::world::home_base::station_extent(s.index) + ship_radius)?;
+    Some(crate::celestial::warp::in_the_lane(site))
+}
+
 /// Completes the jump once the charge finishes: teleport, kill momentum,
 /// spend the fuel locked in at charge-start, clear the destination.
 fn execute_warp_dash(
@@ -2955,12 +3006,13 @@ fn execute_warp_dash(
     mut pending: ResMut<PendingWarpTarget>,
     docking: Option<Res<crate::world::docking::Docking>>,
     ports: Option<Res<crate::diplomacy::stations::FactionStations>>,
+    stations: Option<Res<crate::world::home_base::SystemStations>>,
     mut notifications: MessageWriter<ShowNotification>,
 ) {
     let Ok((entity, mut transform, mut velocity, charging, ship_collider)) = ship_query.single_mut() else { return };
     // Called in to a berth while it charged: the dash is off, and costs
     // nothing.
-    if docking.is_some_and(|d| d.busy()) {
+    if docking.as_ref().is_some_and(|d| d.bringing_in()) {
         commands.entity(entity).remove::<MapWarpCharging>();
         notifications.write(ShowNotification {
             message: "Warp dash cancelled: the station has the ship.".into(),
@@ -2969,7 +3021,7 @@ fn execute_warp_dash(
         });
         return;
     }
-    if !charging.charge_timer.is_finished() {
+    if !charging.charge_timer.is_finished() || docking.is_some_and(|d| d.busy()) {
         return;
     }
 
@@ -2984,6 +3036,7 @@ fn execute_warp_dash(
     let ship_radius = ship_collider.map(|c| c.bound_center.length() + c.bound_radius).unwrap_or(1000.0);
     let port = ports.and_then(|p| p.post).map(|(_, at, extent)| (at, extent));
     let target = crate::narrative::course::landing(charging.target_pos, port);
+    let target = stations.and_then(|s| station_landing(target, ship_radius, &s.sites)).unwrap_or(target);
     let arrival = dash_arrival_clear_of_bodies(target, ship_radius, &immovable);
     if let Some((at, extent)) = port {
         info!("DASH out {:.0} past the starport's reach", arrival.distance(at) - extent);
@@ -3993,7 +4046,17 @@ fn distance_price_multiplier_for(
 /// and a full tank (1,500) cost all but 130c of the 750c you start with. A
 /// one-star bounty (80-300c) barely paid for the flying to it; in autoplay
 /// (2026-11-23) a run was broke after six kills.
-pub const FUEL_PRICE: f32 = 0.2;
+///
+/// 0.15 since the 20,000-credit run (2026-12-25), where a refill took 750 to
+/// 960 of what a job paid.
+pub const FUEL_PRICE: f32 = 0.15;
+
+/// Credits per unit of fuel at a station with this discount, this much dearer
+/// for its distance. Fuel feels half of that: a haul home paid for a good
+/// deal less than the tank it took to fetch.
+fn fuel_unit_price(discount: f32, far: f32) -> f32 {
+    FUEL_PRICE * discount * (1.0 + (far - 1.0) * 0.5)
+}
 
 /// One of the player's guns, as the rearm service sees it.
 #[derive(Clone, Copy)]
@@ -4163,7 +4226,7 @@ fn get_docking_services(
     }
 
     let fuel_missing = fuel_state.max_fuel - fuel_state.current_fuel;
-    let fuel_cost = (fuel_missing * FUEL_PRICE * discounts.fuel * far) as u32;
+    let fuel_cost = (fuel_missing * fuel_unit_price(discounts.fuel, far)) as u32;
 
     vec![
         DockingService {
@@ -4967,7 +5030,7 @@ fn docking_menu_input(
                     if remaining_missing > 1.0 {
                         // `far` too: the services list posts the price with
                         // it, and the bill has to match the price posted.
-                        let per_unit = FUEL_PRICE * discounts.fuel * far;
+                        let per_unit = fuel_unit_price(discounts.fuel, far);
                         let cost = (remaining_missing * per_unit) as u32;
                         // Whatever the credits stretch to, not all or nothing.
                         // A captain 100c short of a full tank used to get no
@@ -5361,7 +5424,7 @@ fn docking_menu_input(
     };
 
     let fuel_missing = fuel_state.max_fuel - fuel_state.current_fuel;
-    let fuel_cost = (fuel_missing * FUEL_PRICE * discounts.fuel * far) as u32;
+    let fuel_cost = (fuel_missing * fuel_unit_price(discounts.fuel, far)) as u32;
 
     let new_idx = selection.0;
     let service_info: Vec<(&str, String, u32, bool)> = vec![
@@ -5564,6 +5627,28 @@ mod dash_arrival_tests {
         assert_eq!(dash_arrival_clear_of_bodies(Vec2::new(0.0, 5_000.0), 1000.0, &bodies), Vec2::new(0.0, 5_000.0));
     }
 
+    /// Picking a station on the map aims at its middle. The ship comes out off
+    /// it, where F docks, whichever side it comes from; a dash to somewhere
+    /// else is left alone.
+    #[test]
+    fn a_dash_to_a_station_comes_out_in_its_lane() {
+        let map = crate::celestial::galaxy::generate_galaxy_map(42);
+        for def in map.systems.iter().take(12) {
+            let sites = crate::world::home_base::station_sites(def);
+            for site in &sites {
+                let extent = crate::world::home_base::station_extent(site.index);
+                for side in [Vec2::X, Vec2::Y, Vec2::NEG_X, Vec2::NEG_Y] {
+                    let out = station_landing(site.pos + side * WARP_DASH_MAX_BUFFER, 1_200.0, &sites).expect("dropped inside the station");
+                    let off = out.distance(site.pos);
+                    assert!(off < site.dock_range() && off > site.radius() + 1_200.0, "{}: {off} off", site.name);
+                    assert!(out.x > site.pos.x + site.radius(), "not in the lane");
+                }
+                let elsewhere = site.pos + Vec2::Y * (extent + 30_000.0);
+                assert_eq!(station_landing(elsewhere, 1_200.0, std::slice::from_ref(site)), None);
+            }
+        }
+    }
+
     #[test]
     fn a_dash_into_a_planet_stops_outside_it() {
         let centre = Vec2::new(100_000.0, 0.0);
@@ -5586,6 +5671,7 @@ mod one_warp_key_tests {
         app.add_plugins(MinimalPlugins)
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<PendingWarpTarget>()
+            .init_resource::<WarpGo>()
             .init_resource::<PendingGalaxyWarpTarget>()
             .init_resource::<crate::combat::targeting::selection::TargetSelection>()
             .init_resource::<FuelState>()
@@ -5651,6 +5737,66 @@ mod one_warp_key_tests {
         assert_eq!(app.world().resource::<FuelState>().current_fuel, fuel, "the fuel went and the ship didn't");
         let at = app.world_mut().query_filtered::<&Transform, With<Ship>>().single(app.world()).unwrap().translation;
         assert_eq!(at, Vec3::ZERO);
+    }
+
+    /// A jump is refused the same way, and one already charging called off.
+    #[test]
+    fn no_jump_while_the_station_brings_the_ship_in() {
+        let mut app = app();
+        app.insert_resource(flown_by_the_station());
+        app.world_mut().resource_mut::<PendingGalaxyWarpTarget>().0 = Some(GalaxyWarpTarget::BlindPoint(Vec2::new(200_000.0, 0.0)));
+        press(&mut app, KeyCode::KeyG);
+        assert_eq!(charging(&mut app), (false, false), "a jump charged on the way in to a berth");
+
+        app.insert_resource(crate::world::docking::Docking::default());
+        press(&mut app, KeyCode::KeyG);
+        assert_eq!(charging(&mut app), (false, true));
+        let fuel = app.world().resource::<FuelState>().current_fuel;
+        app.insert_resource(flown_by_the_station());
+        app.update();
+        assert_eq!(charging(&mut app), (false, false));
+        assert_eq!(app.world().resource::<FuelState>().current_fuel, fuel);
+    }
+
+    /// G at a berth with somewhere picked launches, and the drive takes it
+    /// from there without a second press. With nowhere picked it does nothing.
+    #[test]
+    fn going_from_a_berth_launches_first() {
+        for (jump, want) in [(true, (false, true)), (false, (true, false))] {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+                .insert_state(GameState::StationDocked)
+                .insert_state(BuildState::Inactive)
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<PendingWarpTarget>()
+                .init_resource::<WarpGo>()
+                .init_resource::<PendingGalaxyWarpTarget>()
+                .init_resource::<crate::combat::targeting::selection::TargetSelection>()
+                .init_resource::<FuelState>()
+                .init_resource::<crate::celestial::resources::GalaxyMap>()
+                .init_resource::<crate::celestial::resources::SystemStreamingManager>()
+                .add_message::<ShowNotification>()
+                .add_message::<crate::celestial::events::WarpJumpStarted>()
+                .add_systems(Update, warp_from_the_berth.run_if(in_state(GameState::StationDocked)))
+                .add_systems(Update, (warp_dash_input, crate::celestial::warp::warp_input_system).run_if(in_state(GameState::Exploring)));
+            app.world_mut().spawn((Ship, Transform::default()));
+            let state = |app: &App| *app.world().resource::<State<GameState>>().get();
+            press(&mut app, KeyCode::KeyG);
+            app.update();
+            assert_eq!(state(&app), GameState::StationDocked, "launched with nowhere to go");
+
+            if jump {
+                app.world_mut().resource_mut::<PendingGalaxyWarpTarget>().0 = Some(GalaxyWarpTarget::BlindPoint(Vec2::new(200_000.0, 0.0)));
+            } else {
+                app.world_mut().resource_mut::<PendingWarpTarget>().0 = Some(Vec2::new(30_000.0, 0.0));
+            }
+            press(&mut app, KeyCode::KeyG);
+            app.update();
+            app.update();
+            assert_eq!(state(&app), GameState::Exploring, "G at the berth did nothing");
+            assert_eq!(charging(&mut app), want);
+            assert!(!app.world().resource::<WarpGo>().0, "still asking");
+        }
     }
 
     /// A point on the system map dashes; a pick on the galaxy map jumps.
@@ -6177,5 +6323,18 @@ mod module_panel_tests {
         assert_eq!(scroll_to_show(10.0, 300.0, -30.0, -10.0, false), 0.0);
         assert_eq!(scroll_to_show(100.0, 300.0, 400.0, 420.0, true), 470.0, "a group's first row: up under its heading");
         assert_eq!(scroll_to_show(0.0, 300.0, 30.0, 50.0, true), 0.0, "the top of the list stays the top");
+    }
+}
+
+#[cfg(test)]
+mod fuel_price_tests {
+    use super::*;
+
+    /// Fuel is dearer far out, but by half of what everything else is.
+    #[test]
+    fn far_fuel_costs_half_the_distance_markup() {
+        assert_eq!(fuel_unit_price(1.0, 1.0), FUEL_PRICE);
+        assert!((fuel_unit_price(1.0, 3.0) - FUEL_PRICE * 2.0).abs() < 1e-6);
+        assert!((fuel_unit_price(0.5, 1.0) - FUEL_PRICE * 0.5).abs() < 1e-6);
     }
 }

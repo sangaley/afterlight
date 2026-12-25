@@ -234,6 +234,9 @@ pub struct AiShipNav {
     /// another (the brain moves on to the next waypoint, a trader stops
     /// where it is). Set by movement, cleared by whoever acts on it.
     pub blocked: bool,
+    /// A rammer that has struck, breaking off to come round again: where to,
+    /// and for how many seconds yet (movement owns it).
+    pub peel: Option<(Vec2, f32)>,
 }
 
 impl Default for AiShipNav {
@@ -250,6 +253,7 @@ impl Default for AiShipNav {
             route_side: 0.0,
             progress: Default::default(),
             blocked: false,
+            peel: None,
         }
     }
 }

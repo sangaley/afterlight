@@ -596,3 +596,49 @@ mod dock_step_tests {
         assert_eq!(app.world().resource::<Tutorial>().step, dock_step());
     }
 }
+
+#[cfg(test)]
+mod first_fight_tests {
+    use super::*;
+    use crate::combat::gun_design::{GunDesign, GunDesignPart};
+
+    /// How many built guns a ship has, and what they do a second with every
+    /// round on target.
+    fn guns(path: &str) -> (usize, f32) {
+        let design = crate::building::blueprint::load_design_file(path).unwrap();
+        let mut turrets: std::collections::HashMap<IVec2, Vec<GunDesignPart>> = Default::default();
+        for m in &design.modules {
+            if let Some(ring) = m.extras.as_ref().and_then(|e| e.turret) {
+                turrets.entry(ring).or_default().push(GunDesignPart { module_type: m.module_type, offset: m.grid_pos, rotation: m.rotation, turret: false });
+            }
+        }
+        let each: Vec<f32> = turrets
+            .into_values()
+            .filter_map(|parts| GunDesign { name: String::new(), description: String::new(), parts, shell: None, faction: None, point_defence: false }.assembled())
+            .map(|g| g.stats.damage * crate::combat::gun_assembly::built_damage_scale() * g.stats.rpm / 60.0)
+            .collect();
+        (each.len(), each.iter().sum())
+    }
+
+    /// The first fight, in the ship you start with: long enough to be one,
+    /// short enough to win. The raider and the starting ship are both data;
+    /// change either and this says what it did to the lesson.
+    #[test]
+    fn the_training_raider_is_a_fight_for_the_starting_ship() {
+        let raider = "designs/factions/recursive_kingdom.json";
+        let design = crate::building::blueprint::load_design_file(raider).unwrap();
+        let registry = crate::building::registry::build_registry();
+        let blocks = design.hull_cells.iter().map(|c| c.material.health_multiplier() * 100.0).sum::<f32>()
+            + design.modules.iter().map(|m| registry.get(m.module_type).health).sum::<f32>();
+        let (count, yours) = guns("designs/starter.json");
+        let (theirs, hits) = guns(raider);
+        // A ship is done well before its last block: call it a third of them.
+        let seconds = blocks * TUTORIAL_ENEMY_TOUGHNESS / 3.0 / yours;
+        eprintln!("you: {count} guns, {yours:.0}/s; raider: {blocks:.0} health, {theirs} guns, {hits:.0}/s; {seconds:.0} s on target");
+        if let Ok(other) = std::env::var("AFTERLIGHT_COMPARE_SHIP") {
+            eprintln!("{other}: {:?}", guns(&other));
+        }
+        assert_eq!(count, 4);
+        assert!((8.0..45.0).contains(&seconds), "{seconds:.0} s of steady hits to beat it");
+    }
+}

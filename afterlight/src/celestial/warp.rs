@@ -84,15 +84,22 @@ pub fn warp_input_system(
     mut charging_query: Query<(Entity, &mut WarpCharging), With<Ship>>,
     mut notifications: MessageWriter<ShowNotification>,
     mut jump_events: MessageWriter<WarpJumpStarted>,
-    ward: Option<Res<crate::narrative::ward::WardState>>,
-    overheard: Option<ResMut<crate::narrative::news::Overheard>>,
+    (ward, overheard): (Option<Res<crate::narrative::ward::WardState>>, Option<ResMut<crate::narrative::news::Overheard>>),
     preload: Option<ResMut<WarpPreload>>,
     site: Option<Res<crate::narrative::site::SitePlace>>,
+    docking: Option<Res<crate::world::docking::Docking>>,
+    mut go: ResMut<crate::ui::WarpGo>,
 ) {
+    let bringing_in = docking.is_some_and(|d| d.bringing_in());
+    // The map's Jump button, or G at a berth, is the same as pressing the key.
+    let asked = go.0 && pending.0.is_some();
+    if asked {
+        go.0 = false;
+    }
     // The key starts the charge and it runs on its own from there — no need
     // to hold it through the whole charge. A second press while
     // already charging cancels instead.
-    if crate::ui::warp_key_pressed(&keyboard) {
+    if crate::ui::warp_key_pressed(&keyboard) || asked {
         if let Ok((entity, _)) = charging_query.single() {
             commands.entity(entity).remove::<WarpCharging>();
             notifications.write(ShowNotification {
@@ -104,6 +111,14 @@ pub fn warp_input_system(
             // No star picked, or a dash already spinning up: the key is the
             // local dash's (ui::warp_dash_input), and so is "no destination".
             let Some(target) = pending.0.filter(|_| !dash_charging) else { return };
+            if bringing_in {
+                notifications.write(ShowNotification {
+                    message: "No jump while the station brings the ship in - F skips to the berth.".into(),
+                    notification_type: NotificationType::Warning,
+                    duration: 3.0,
+                });
+                return;
+            }
             let Some(target_pos) = target_galaxy_pos(&galaxy_map, target) else { return };
             // Into the dark only with a working Dark Ward aboard.
             if let GalaxyWarpTarget::System(id) = target {
@@ -199,6 +214,17 @@ pub fn warp_input_system(
 
     // Tick charge timer
     if let Ok((entity, mut charging)) = charging_query.single_mut() {
+        // Called in to a berth while it charged: the jump is off, and costs
+        // nothing.
+        if bringing_in {
+            commands.entity(entity).remove::<WarpCharging>();
+            notifications.write(ShowNotification {
+                message: "Jump cancelled: the station has the ship.".into(),
+                notification_type: NotificationType::Info,
+                duration: 3.0,
+            });
+            return;
+        }
         let before = charging.charge_timer.fraction();
         let done = match preload.as_ref().filter(|_| charging.until_loaded) {
             // As far along as the loading at the far end, which starts to be
@@ -419,8 +445,7 @@ pub(crate) fn plan_arrival(
         // Out in its docking lane (east, kept clear for the berths), a little
         // to one side: a random bearing put the ship on top of a starport's
         // piers, for collision to shove it off. Still inside docking range.
-        let across = (rand::random::<f32>() - 0.5) * 3_000.0;
-        return (resolved, site.pos + Vec2::new(site.radius() + STATION_ARRIVAL_STANDOFF * 2.5, across));
+        return (resolved, in_the_lane(site));
     }
     let at = if def.faction.is_some() {
         let cluster_center = galaxy::faction_cluster_center(def);
@@ -434,6 +459,13 @@ pub(crate) fn plan_arrival(
         def.local_center + dir * super::sun::past_the_sun(def, 60_000.0)
     };
     (resolved, at)
+}
+
+/// Off a station, out in its docking lane: where a jump or a dash to it comes
+/// out, inside docking range.
+pub fn in_the_lane(site: &crate::world::home_base::StationSite) -> Vec2 {
+    let across = (rand::random::<f32>() - 0.5) * 3_000.0;
+    site.pos + Vec2::new(site.radius() + STATION_ARRIVAL_STANDOFF * 2.5, across)
 }
 
 /// How far past the reach of a hostile system's star the drive puts you:

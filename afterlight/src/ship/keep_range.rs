@@ -24,6 +24,8 @@ use crate::resources::InputState;
 #[derive(Resource, Default)]
 pub struct KeepRange {
     pub ship: Option<Entity>,
+    /// Made fast to a wreck its people are working (`hold_by_wreck`).
+    pub line: Option<Line>,
 }
 
 /// How far into its fighting reach the ship sits: inside it, so a target
@@ -134,54 +136,70 @@ pub fn keep_range(
     }
 }
 
-/// How far off its place beside a wreck the ship lets itself get before it
-/// asks for full speed back to it.
+/// The most speed it takes up getting back to its place beside a wreck.
 const PLACE_SPEED: f32 = 250.0;
+/// How hard the lines to a wreck haul the ship round, in u/s²: enough to stop
+/// it in a few seconds and to follow a wreck that is drifting off.
+const LINE_PULL: f32 = 60.0;
 
-/// Thrust, as a share of full, that keeps a ship at `place` beside something
+/// The velocity, a frame on, of a ship made fast at `place` beside something
 /// moving at `with`.
-pub fn station_thrust(at: Vec2, vel: Vec2, place: Vec2, with: Vec2) -> Vec2 {
+fn on_the_line(at: Vec2, vel: Vec2, place: Vec2, with: Vec2, dt: f32) -> Vec2 {
     let want = with + ((place - at) * SPEED_PER_UNIT).clamp_length_max(PLACE_SPEED);
-    ((want - vel) / FULL_THRUST_AT * 3.0).clamp_length_max(1.0)
+    vel + (want - vel).clamp_length_max(LINE_PULL * dt)
 }
 
-/// While a salvage detail is out and nobody is steering, the ship stays where
-/// it is beside the wreck.
+/// Where the ship is made fast while its people work a wreck.
+#[derive(Clone, Copy)]
+pub struct Line {
+    wreck: Entity,
+    /// The wreck last frame.
+    was: Vec2,
+    /// The ship's place, from the wreck.
+    beside: Vec2,
+}
+
+/// While a salvage detail is out and nobody is steering, the ship is made fast
+/// to the wreck: it stays where it is beside it, and neither a star's pull nor
+/// the way the wreck still has on it takes it off (`gravity` leaves it be).
 ///
-/// A star pulls the ship and not the wrecks, and a wreck still has the way on
-/// it that it died with, so a parked ship slid off its wreck in under a
-/// minute and the detail came home with nearly nothing. Any WASD moves it; let
-/// go, and it holds the new spot.
+/// It used to hold itself there on its engines, and couldn't. The detail takes
+/// the engineers with it, whoever is left stands down after ten seconds with
+/// no throttle on, and engines nobody works push nothing. So near a sun it
+/// slid off and the detail came home with nearly nothing, and at four times
+/// speed it did so in a minute. Any WASD casts off; let go, and it makes fast
+/// at the new spot.
 pub fn hold_by_wreck(
-    keep: Res<KeepRange>,
-    mut input: ResMut<InputState>,
-    me: Query<(&GlobalTransform, &Velocity), With<Ship>>,
+    mut keep: ResMut<KeepRange>,
+    input: Res<InputState>,
+    mut me: Query<(&GlobalTransform, &mut Velocity), With<Ship>>,
     hands: Query<&crate::crew::eva_salvage::EvaSalvaging>,
     places: Query<&GlobalTransform, Without<Ship>>,
     time: Res<Time>,
-    // The wreck, where it was last frame, and the ship's place beside it.
-    mut held: Local<Option<(Entity, Vec2, Vec2)>>,
 ) {
     let steering = input.movement != Vec2::ZERO || input.brake;
     let wreck = hands.iter().next().map(|h| h.wreck);
     let (Some(wreck), false, None) = (wreck, steering, keep.ship) else {
-        *held = None;
+        if keep.line.is_some() {
+            keep.line = None;
+        }
         return;
     };
-    let (Ok((gt, vel)), Ok(there)) = (me.single(), places.get(wreck)) else {
-        *held = None;
-        return;
-    };
-    let (at, there, dt) = (gt.translation().truncate(), there.translation().truncate(), time.delta_secs());
-    let (was, beside) = match *held {
-        Some((of, was, beside)) if of == wreck => (was, beside),
-        _ => (there, at - there),
-    };
-    *held = Some((wreck, there, beside));
+    let Ok((gt, mut vel)) = me.single_mut() else { return };
+    let (at, dt) = (gt.translation().truncate(), time.delta_secs());
+    let old = keep.line.filter(|l| l.wreck == wreck);
+    // Stripped to nothing, with hands still on the way home: stay put for them.
+    let Some(there) = places.get(wreck).ok().map(|t| t.translation().truncate()).or(old.map(|l| l.was)) else { return };
+    let line = old.unwrap_or(Line { wreck, was: there, beside: at - there });
+    keep.line = Some(Line { was: there, ..line });
     if dt <= 0.0 {
         return;
     }
-    input.autopilot = station_thrust(at, vel.0, there + beside, (there - was) / dt);
+    let with = (there - line.was) / dt;
+    vel.0 = on_the_line(at, vel.0, there + line.beside, with, dt);
+    if std::env::var_os("AFTERLIGHT_HELM_TRACE").is_some() && (time.elapsed_secs() % 2.0) < dt {
+        info!("HOLD {:.0} u off its place by the wreck, own speed {:.0}, wreck's {:.0}, frame {:.3}", at.distance(there + line.beside), vel.0.length(), with.length(), dt);
+    }
 }
 
 /// A faint ring round the target at the distance being held.
@@ -205,23 +223,67 @@ pub fn draw_keep_range(
 mod tests {
     use super::*;
 
-    /// A star pulling at the ship, a wreck drifting off: parked beside it for
-    /// two minutes, it is still beside it.
+    /// A star pulling at the ship, a wreck drifting off, nobody in the engine
+    /// room: parked beside it for two minutes, it is still beside it, at a
+    /// smooth frame rate and at four times speed on a slow one alike.
     #[test]
     fn a_ship_working_a_wreck_stays_by_it() {
-        const FULL: f32 = 90.0;
-        let (dt, pull, drift) = (1.0 / 60.0, Vec2::new(18.0, -9.0), Vec2::new(-60.0, 25.0));
-        let (mut at, mut vel, mut wreck) = (Vec2::ZERO, Vec2::new(120.0, 0.0), Vec2::new(1500.0, 400.0));
-        let beside = at - wreck;
-        let mut worst: f32 = 0.0;
-        for _ in 0..(120.0 / dt) as usize {
-            vel += (station_thrust(at, vel, wreck + beside, drift) * FULL + pull) * dt;
-            at += vel * dt;
-            wreck += drift * dt;
-            worst = worst.max((at - wreck - beside).length());
+        use crate::celestial::components::{GravityAffected, GravityForce};
+        use crate::crew::eva_salvage::EvaSalvaging;
+
+        #[derive(Resource)]
+        struct Drift(Vec2);
+        fn sail(time: Res<Time>, drift: Res<Drift>, mut ship: Query<(&mut Transform, &Velocity), With<Ship>>, mut rest: Query<&mut Transform, (With<Wreck>, Without<Ship>)>) {
+            for (mut tf, vel) in &mut ship {
+                tf.translation += (vel.0 * time.delta_secs()).extend(0.0);
+            }
+            for mut tf in &mut rest {
+                tf.translation += (drift.0 * time.delta_secs()).extend(0.0);
+            }
         }
-        assert!(worst < 600.0, "slid {worst} off");
-        assert!((at - wreck - beside).length() < 250.0, "settled {} off", (at - wreck - beside).length());
+        #[derive(Component)]
+        struct Wreck;
+
+        for (dt, pull) in [(1.0 / 60.0, Vec2::new(18.0, -9.0)), (0.2, Vec2::new(150.0, -90.0))] {
+            let mut app = App::new();
+            app.add_message::<ShowNotification>()
+                .add_message::<crate::celestial::events::GravityWarning>()
+                .init_resource::<KeepRange>()
+                .init_resource::<InputState>()
+                .init_resource::<Time>()
+                .insert_resource(Drift(Vec2::new(-60.0, 25.0)))
+                .add_systems(Update, (hold_by_wreck, crate::celestial::gravity::apply_gravity_to_ship, sail).chain())
+                .add_systems(PostUpdate, |mut q: Query<(&Transform, &mut GlobalTransform)>| {
+                    for (tf, mut gt) in &mut q {
+                        *gt = GlobalTransform::from(*tf);
+                    }
+                });
+            let ship = app.world_mut().spawn((Ship, Transform::default(), GlobalTransform::default(), Velocity(Vec2::new(120.0, 0.0)), ShipPhysics::default(), GravityForce(pull), GravityAffected { mass: 1.0 })).id();
+            let beside = Vec3::new(1_500.0, 400.0, 0.0);
+            let wreck = app.world_mut().spawn((Wreck, Transform::from_translation(beside), GlobalTransform::from_translation(beside))).id();
+            app.world_mut().spawn(EvaSalvaging {
+                wreck,
+                grab_target: wreck,
+                phase: crate::crew::eva_salvage::EvaPhase::Outbound,
+                carrying: None,
+                recalled: false,
+                home_local: Vec3::ZERO,
+                base_color: Color::WHITE,
+                lock: None,
+                leg: None,
+            });
+            let mut worst: f32 = 0.0;
+            for _ in 0..(120.0 / dt) as usize {
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt));
+                app.update();
+                let at = |e: Entity| app.world().get::<Transform>(e).unwrap().translation;
+                worst = worst.max((at(wreck) - at(ship) - beside).length());
+            }
+            let at = |e: Entity| app.world().get::<Transform>(e).unwrap().translation;
+            let off = (at(wreck) - at(ship) - beside).length();
+            assert!(worst < 600.0, "slid {worst} off at {dt} a frame");
+            assert!(off < 100.0, "settled {off} off at {dt} a frame");
+        }
     }
 
     #[test]
