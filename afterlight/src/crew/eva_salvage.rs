@@ -236,7 +236,7 @@ pub fn order_salvage_detail(
         // detail, no reason. Say how far, and leave the press for a dock or
         // settlement that may want it -- unless a station is in range, whose
         // own prompt is already the one on screen.
-        if nearest_any < ORDER_RANGE * 2.0 && stations.nearest_in_range(ship_pos).is_none() {
+        if nearest_any < ORDER_RANGE * 5.0 && stations.nearest_in_range(ship_pos).is_none() {
             notifications.write(ShowNotification {
                 message: format!(
                     "Wreck out of reach ({}) - close within {} to send a detail.",
@@ -1141,7 +1141,7 @@ mod out_of_reach_tests {
 
     #[test]
     fn no_wreck_nearby_says_nothing() {
-        let mut app = app(ORDER_RANGE * 3.0);
+        let mut app = app(ORDER_RANGE * 6.0);
         app.update();
         assert!(notices(&app).is_empty());
     }

@@ -27,13 +27,13 @@ const DWELL_S: (f32, f32) = (45.0, 120.0);
 const ARRIVE: f32 = 2_500.0;
 /// Room left between a station's hull and a trader at its berth.
 const BERTH_MARGIN: f32 = 3_000.0;
-/// How far out from the star ships jump in and out.
-const JUMP_RADIUS: f32 = 90_000.0;
+/// How far past the reach of its star (celestial::sun) ships jump in and out.
+const JUMP_PAST: f32 = 100_000.0;
 /// Chance that a trader leaving a berth leaves the system.
 const LEAVE_CHANCE: f32 = 0.25;
 /// Off-screen pace. Stations can be 400 km apart: crossing at the old 60 u/s
 /// took two hours, and nobody ever saw anyone arrive anywhere.
-const CRUISE: (f32, f32) = (600.0, 900.0);
+const CRUISE: (f32, f32) = (750.0, 1_500.0);
 /// On-screen pace, at least. Going by thrust a laden freighter on patrol speed
 /// made 80 u/s: 40 seconds to cross one ship-length, which from any distance
 /// looked parked. Its escorts go a little faster, to keep up.
@@ -308,14 +308,44 @@ const JUMP_MARGIN: f32 = 6_000.0;
 /// of the star and the planets. It was a flat 90 km from the star's centre,
 /// and stars are 40 to 150 km in radius: most jump points were inside one.
 pub fn jump_point(from: &StarSystemDef, to: &StarSystemDef, sign: f32) -> Vec2 {
-    let at = from.local_center + (to.galaxy_pos - from.galaxy_pos).normalize_or(Vec2::X) * JUMP_RADIUS * sign;
+    let at = from.local_center + (to.galaxy_pos - from.galaxy_pos).normalize_or(Vec2::X) * crate::celestial::sun::past_the_sun(from, JUMP_PAST) * sign;
     clear_point(from, at, JUMP_MARGIN)
 }
 
 /// A point round the star for a trader with no station to make for.
 fn open_point(def: &StarSystemDef, rng: &mut impl Rng) -> Vec2 {
-    let at = def.local_center + Vec2::from_angle(rng.gen_range(0.0..std::f32::consts::TAU)) * rng.gen_range(30_000.0..120_000.0);
+    let at = def.local_center + Vec2::from_angle(rng.gen_range(0.0..std::f32::consts::TAU)) * crate::celestial::sun::past_the_sun(def, rng.gen_range(40_000.0..200_000.0));
     clear_point(def, at, JUMP_MARGIN)
+}
+
+/// A system is filled no nearer you than this: your own berth's roads.
+const PREVIEW_CLEAR: f32 = 25_000.0;
+/// How many of the systems next door a trader may come in from.
+const FROM_NEIGHBOURS: usize = 5;
+/// Seconds between one trader setting out and the next, once a system has
+/// been filled: least and most.
+const NEXT_IN_S: (f32, f32) = (12.0, 50.0);
+
+/// Where one trader jumps in: from any of the systems round this one, a
+/// little off the straight line to it and as far out as its drive dropped it.
+/// They all used to come from the nearest system its house held, at the very
+/// same point: two a second as a game began, in single file to the station.
+pub fn trader_jump_in(galaxy: &GalaxyMap, def: &StarSystemDef, rng: &mut impl Rng) -> Vec2 {
+    let near = crate::celestial::galaxy::nearest_neighbors(galaxy, def.id, FROM_NEIGHBOURS);
+    let toward = (!near.is_empty())
+        .then(|| near[rng.gen_range(0..near.len())])
+        .and_then(|id| galaxy.systems.iter().find(|s| s.id == id))
+        .map_or(rng.gen_range(0.0..std::f32::consts::TAU), |s| (s.galaxy_pos - def.galaxy_pos).to_angle());
+    let bearing = toward + rng.gen_range(-0.3..0.3);
+    let out = crate::celestial::sun::past_the_sun(def, rng.gen_range(50_000.0..330_000.0));
+    clear_point(def, def.local_center + Vec2::from_angle(bearing) * out, JUMP_MARGIN)
+}
+
+/// Where a trader is when you first see a system, which has been going about
+/// its business all along: anywhere along the way from where it came in to
+/// where it is bound, or (None) already there.
+fn already_under_way(from: Vec2, to: Vec2, rng: &mut impl Rng) -> Option<Vec2> {
+    (rng.gen::<f32>() > 0.3).then(|| from.lerp(to, rng.gen_range(0.05..0.92)))
 }
 
 /// What a trader is called: the same every time you meet it, and nothing to
@@ -377,6 +407,9 @@ pub fn run_traffic(
     trade: (ResMut<crate::resources::MarketEvents>, Commands, Query<(Entity, &super::fleet::FleetMember, &AiShipType, Option<&AiShipClass>, Has<CarriedCargo>)>),
     mut flips: MessageReader<crate::celestial::territory::SystemChangedHands>,
     mut lost: Local<Vec<(Vec<PortId>, Option<AiShipType>)>>,
+    // When each running system next has a trader set out for it; no entry, and
+    // it hasn't been filled yet.
+    mut due: Local<std::collections::HashMap<u32, f32>>,
 ) {
     let (mut market, mut commands, crews) = trade;
     // Read every frame (a message lives two): the ports of a system that
@@ -773,38 +806,55 @@ pub fn run_traffic(
         }
     }
 
-    // Keep them coming, a couple at a time.
+    // Keep them coming. A system you have just come to is filled at once with
+    // traders already about their business; after that one sets out for it at
+    // a time, whenever it is short.
     let counts = trader_counts(&sim.fleets);
     let systems: Vec<u32> = streaming.warm_systems.iter().copied().chain([loaded]).collect();
+    due.retain(|id, _| systems.contains(id));
     let mut arrivals: Vec<(u32, Vec2, AiShipType)> = Vec::new();
     for id in systems {
         let Some(system) = galaxy.systems.iter().find(|s| s.id == id) else { continue };
         let quota = trade_quota(system);
         let have = counts.get(&id).copied().unwrap_or(0);
-        for _ in have..quota.min(have + 2) {
+        let filling = !due.contains_key(&id);
+        // The one you're in waits for its stations to be there to fly to.
+        if filling && id == loaded && stops.is_empty() && now < 10.0 {
+            continue;
+        }
+        if !filling && now < due[&id] {
+            continue;
+        }
+        due.insert(id, now + rng.gen_range(NEXT_IN_S.0..NEXT_IN_S.1));
+        for _ in have..if filling { quota } else { quota.min(have + 1) } {
             let who = trade_factions(system.faction);
             let faction = who[rng.gen_range(0..who.len())];
             // Half run alone, half in convoy with guards.
             let wanted = if rng.gen::<bool>() { FleetKind::Convoy } else { FleetKind::Patrol };
             let mut held = fleet::Held::new();
             let Some(hulls) = fleet::compose(faction, wanted, &mut rng, &mut held).filter(|h| !h.is_empty()) else { continue };
-            // Already on its way somewhere, and not on top of you.
             let stop = (id == loaded && !stops.is_empty()).then(|| stops[rng.gen_range(0..stops.len())].clone());
-            // In by a jump from next door, like anyone else. They used to
-            // begin 55-110 km from the station they were bound for, on any
-            // bearing, as if they had always been there.
-            let at = super::simulation::jump_in_point(&galaxy, system, Some(faction), &mut rng);
-            if id == loaded && player_pos.is_some_and(|p| p.distance(at) < super::simulation::ARRIVAL_RANGE) {
+            let came_in = trader_jump_in(&galaxy, system, &mut rng);
+            let goal = stop.as_ref().map_or_else(|| open_point(system, &mut rng), |s| s.berth_wide(came_in, 6_000.0));
+            let under_way = if filling { already_under_way(came_in, goal, &mut rng) } else { Some(came_in) };
+            // Off the straight line if a planet or the star is on it.
+            let at = under_way.map_or(goal, |p| clear_point(system, p, JUMP_MARGIN));
+            // Never out of nowhere in front of you. (One already lying at a
+            // station may be near it with you: it was there first.)
+            let nearest = if filling { PREVIEW_CLEAR } else { super::simulation::ARRIVAL_RANGE };
+            if under_way.is_some() && id == loaded && player_pos.is_some_and(|p| p.distance(at) < nearest) {
                 continue;
             }
-            arrivals.push((id, at, faction));
+            if !filling {
+                arrivals.push((id, at, faction));
+            }
             let (mut new_fleet, members) = fleet::new_fleet(faction, FleetKind::Convoy, &hulls, id, at, at, 1.0e9, &mut rng);
             new_fleet.cruise = rng.gen_range(CRUISE.0..CRUISE.1);
             new_fleet.trade = Some(TradeRun {
-                bound_for: stop.as_ref().map_or_else(String::new, |s| s.name.clone()),
+                bound_for: stop.as_ref().map_or_else(|| system.name.clone(), |s| s.name.clone()),
                 ..default()
             });
-            new_fleet.destination = stop.as_ref().map_or(at, |s| s.berth_wide(at, convoy_spread(members.iter())));
+            new_fleet.destination = stop.as_ref().map_or(goal, |s| s.berth_wide(at, convoy_spread(members.iter())));
             sim.add_fleet(new_fleet, members);
         }
     }
@@ -822,6 +872,7 @@ pub fn run_traffic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::SeedableRng;
 
     fn stop(name: &str, x: f32) -> Stop {
         Stop { name: name.into(), pos: Vec2::new(x, 0.0), radius: 1_000.0, shape: Vec::new(), lane: false, avoid: Vec::new(), vel: Vec2::ZERO, port: None }
@@ -837,6 +888,38 @@ mod tests {
         // With one place to go, it goes there.
         assert_eq!(next_stop(&stops[..1], "Haven", &mut rng).unwrap().name, "Haven");
         assert!(next_stop(&[], "Haven", &mut rng).is_none());
+    }
+
+    /// Traders come in from all round a system and from all distances, never
+    /// out of the sun, and not in single file.
+    #[test]
+    fn traders_come_from_different_places() {
+        let galaxy = crate::celestial::galaxy::generate_galaxy_map(42);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        for def in galaxy.systems.iter().take(12) {
+            let at: Vec<Vec2> = (0..16).map(|_| trader_jump_in(&galaxy, def, &mut rng)).collect();
+            let r = crate::celestial::sun::star_radius(def);
+            let out: Vec<f32> = at.iter().map(|p| p.distance(def.local_center)).collect();
+            assert!(out.iter().all(|d| *d > crate::celestial::sun::wave_edge(r)), "{}: in its sun", def.name);
+            let (lo, hi) = out.iter().fold((f32::MAX, 0.0f32), |(l, h), d| (l.min(*d), h.max(*d)));
+            assert!(hi - lo > 100_000.0, "{}: all {lo:.0}-{hi:.0} out", def.name);
+            let crowded = at.iter().enumerate().flat_map(|(i, a)| at[..i].iter().map(move |b| a.distance(*b))).filter(|d| *d < 10_000.0).count();
+            assert!(crowded < 8, "{}: {crowded} pairs on top of each other", def.name);
+        }
+    }
+
+    /// A system you come to has some in port and the rest strung out along
+    /// their way, not all at the start of it.
+    #[test]
+    fn a_new_system_is_already_busy() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        let (from, to) = (Vec2::ZERO, Vec2::X * 100_000.0);
+        let all: Vec<Option<Vec2>> = (0..200).map(|_| already_under_way(from, to, &mut rng)).collect();
+        let there = all.iter().filter(|p| p.is_none()).count();
+        assert!((30..100).contains(&there), "{there} of 200 in port");
+        let early = all.iter().flatten().filter(|p| p.x < 33_000.0).count();
+        let late = all.iter().flatten().filter(|p| p.x > 66_000.0).count();
+        assert!(early > 20 && late > 20, "{early} early, {late} late");
     }
 
     #[test]

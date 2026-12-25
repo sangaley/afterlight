@@ -172,6 +172,7 @@ impl Plugin for DebugPlugin {
                 Update,
                 (
                     debug_actions,
+                    debug_tour,
                     debug_breach_hull,
                     debug_kill_flagged,
                     draw_hitboxes,
@@ -655,13 +656,13 @@ fn debug_actions(
         notify(&mut notifications, format!("[debug] cleared {} nearby hostiles", cleared));
     }
 
-    // Teleports to the current system's star — always a known, reachable
-    // point regardless of how the local map looks.
+    // Teleports to the current system's star, inside its heat: the quick way
+    // to see it burn and erupt.
     if keyboard.just_pressed(KeyCode::Digit3) {
         if let Some(def) = galaxy.streaming.loaded_system.and_then(|id| galaxy.galaxy_map.systems.iter().find(|s| s.id == id)) {
-            let target = def.local_center + Vec2::new(80_000.0, 0.0);
+            let target = def.local_center + Vec2::new(crate::celestial::sun::star_radius(def) * 1.2, 0.0);
             commands.entity(ship_entity).try_insert(DebugTeleportTo(target));
-            notify(&mut notifications, format!("[debug] teleporting to {}'s star", def.name));
+            notify(&mut notifications, format!("[debug] teleporting into the heat of {}'s star", def.name));
         }
     }
 
@@ -745,6 +746,47 @@ fn debug_actions(
         }
         notify(&mut notifications, "[debug] repaired + refueled + rearmed".into());
     }
+}
+
+/// V, with the menu open: the next sight in this system. Its star, each
+/// planet (from its day side's edge), each nebula, a rock.
+fn debug_tour(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    menu: Res<DebugMenu>,
+    mut commands: Commands,
+    ship: Query<Entity, With<Ship>>,
+    bodies: Query<(&Transform, &crate::celestial::components::CelestialBody)>,
+    clouds: Option<Res<crate::celestial::nebula::Clouds>>,
+    mut at: Local<usize>,
+) {
+    use crate::celestial::components::CelestialBodyType as B;
+    if !menu.open || !keyboard.just_pressed(KeyCode::KeyV) {
+        return;
+    }
+    let Ok(ship) = ship.single() else { return };
+    let mut stops: Vec<(String, Vec2)> = Vec::new();
+    let of = |kind: B| bodies.iter().filter(move |(_, b)| b.body_type == kind);
+    for (tf, b) in of(B::Star) {
+        stops.push((b.name.clone(), tf.translation.truncate() + Vec2::new(b.radius * 1.7, 0.0)));
+    }
+    let mut planets: Vec<_> = of(B::Planet).collect();
+    planets.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    for (tf, b) in planets {
+        stops.push((format!("{} r={:.0}", b.name, b.radius), tf.translation.truncate() + Vec2::new(b.radius * 1.15 + 500.0, 0.0)));
+    }
+    for c in clouds.iter().flat_map(|c| &c.here) {
+        stops.push((format!("{} reach={:.0}", c.kind.name(), c.reach), c.center));
+    }
+    if let Some((tf, b)) = of(B::Asteroid).next() {
+        stops.push(("a rock".into(), tf.translation.truncate() + Vec2::new(b.radius + 400.0, 0.0)));
+    }
+    if stops.is_empty() {
+        return;
+    }
+    let (name, to) = &stops[*at % stops.len()];
+    info!("TOUR {}/{}: {name} at {to}", *at % stops.len() + 1, stops.len());
+    commands.entity(ship).try_insert(DebugTeleportTo(*to));
+    *at += 1;
 }
 
 /// One-frame marker: teleport this entity to the given position next frame.

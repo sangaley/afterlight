@@ -133,9 +133,10 @@ fn lights_image(seed: u64) -> Image {
 
 /// How many cities light a capital world's night side.
 const CITIES: usize = 140;
-/// How dark the night side's shadow gets, and how far out it reaches (just
+/// How dark the night side's shadow gets (on top of the night every planet
+/// has now, vfx::space_materials), and how far out it reaches (just
 /// past the lights, inside the art's glow).
-const NIGHT_SHADE: f32 = 0.62;
+const NIGHT_SHADE: f32 = 0.12;
 const NIGHT_DISC: f32 = 0.825;
 /// The planet art's disc fills 82-84% of its image (the rest is its glow):
 /// lights stay inside it, or they hang in space past the limb.

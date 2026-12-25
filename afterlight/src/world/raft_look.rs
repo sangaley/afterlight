@@ -290,7 +290,7 @@ const MAX_STAGED: usize = 2;
 /// station's own metal in its owner's, Haven's in a plain gunmetal.
 fn paint_for(key: LookKey) -> Paintwork {
     let seed = key.0.bytes().fold(7u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64));
-    let faction = if library().contains_key(key.0) {
+    let faction = if super::raft::ship(key.0).is_some() {
         super::raft_life::faction_named(faction_of(key.0))
     } else {
         key.1.checked_sub(1).and_then(|i| super::station_style::OWNERS.get(i as usize)).copied()
@@ -341,7 +341,7 @@ fn blocks_of(key: &'static str, d: &Design, registry: &ModuleRegistry) -> (Vec<H
         size: registry.get(t).size,
         rotation,
     };
-    if library().contains_key(key) {
+    if super::raft::ship(key).is_some() {
         if let Some(bp) = crate::building::blueprint::load_design_file(format!("designs/factions/{key}.json")) {
             let hull = bp.hull_cells.iter().map(|h| hull_seg(h.grid_pos, h.layer, h.material)).collect();
             let mods = bp

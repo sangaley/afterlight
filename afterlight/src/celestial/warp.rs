@@ -431,20 +431,20 @@ pub(crate) fn plan_arrival(
             .unwrap_or(30_000.0);
         cluster_center + dir * territory_radius * 0.5
     } else {
-        def.local_center + dir * 100_000.0
+        def.local_center + dir * super::sun::past_the_sun(def, 60_000.0)
     };
     (resolved, at)
 }
 
-/// How far out from a hostile system's star the drive puts you: past the
-/// jump points, short of its stations (180-420 km out).
-const HOSTILE_EDGE: f32 = 140_000.0;
+/// How far past the reach of a hostile system's star the drive puts you:
+/// past the jump points, short of its stations.
+const HOSTILE_EDGE: f32 = 125_000.0;
 
 /// Where a jump from `from` (galaxy position) into the hostile system `def`
 /// comes out: on the side you came from, clear of the star and the planets.
 pub fn hostile_arrival(def: &super::resources::StarSystemDef, from: Vec2) -> Vec2 {
     let side = (from - def.galaxy_pos).normalize_or(Vec2::X);
-    crate::ai_ship::traffic::clear_point(def, def.local_center + side * HOSTILE_EDGE, 8_000.0)
+    crate::ai_ship::traffic::clear_point(def, def.local_center + side * super::sun::past_the_sun(def, HOSTILE_EDGE), 8_000.0)
 }
 
 /// The jump drive's reach, by refit, before the galaxy has its say.

@@ -52,7 +52,9 @@ impl Plugin for UiPlugin {
             .add_systems(Startup, nebula::spawn_sky)
             .add_systems(
                 Update,
-                nebula::update_sky.run_if(in_state(GameState::Exploring).or_else(in_state(GameState::StationDocked)).or_else(in_state(GameState::Paused))),
+                // Docked at a starport too: left out, the sky stayed where the
+                // camera had been and the bare background showed past its edge.
+                nebula::update_sky.run_if(not(in_state(GameState::MainMenu))),
             )
             // Clickable menu buttons + Settings overlay (main/pause/game-over).
             // These run in every state — the queries are empty unless a menu
@@ -65,6 +67,7 @@ impl Plugin for UiPlugin {
                     nebula::show_menu_nebula,
                     menu_buttons::menu_button_dispatch,
                     menu_buttons::apply_audio_settings,
+                    menu_buttons::notice_full_screen.before(menu_buttons::apply_display_settings),
                     menu_buttons::apply_display_settings,
                     menu_buttons::save_settings,
                     menu_buttons::manage_settings_overlay,
@@ -1522,6 +1525,7 @@ pub fn update_celestial_hud(
     mut system_text_query: Query<(&mut Text, &mut TextColor), (With<SystemInfoText>, Without<GravityIndicatorText>)>,
     mut gravity_text_query: Query<(&mut Text, &mut TextColor), (With<GravityIndicatorText>, Without<SystemInfoText>)>,
     place: (Res<crate::celestial::resources::SystemStreamingManager>, Res<crate::celestial::resources::GalaxyMap>, Res<crate::diplomacy::FactionStanding>),
+    around: (Option<Res<crate::celestial::sun::SolarWeather>>, Option<Res<crate::celestial::nebula::Clouds>>),
 ) {
     // System name, and whether it wants you dead.
     if let Ok((mut text, mut color)) = system_text_query.single_mut() {
@@ -1538,6 +1542,24 @@ pub fn update_celestial_hud(
     let ship_pos = ship_query.single()
         .map(|t| t.translation.truncate())
         .unwrap_or(Vec2::ZERO);
+
+    // The hull burning, or the cloud you're in, before how hard things pull.
+    let heat = around.0.as_ref().map_or(0.0, |w| w.heat);
+    let cloud = around.1.as_ref().and_then(|c| c.at(ship_pos)).map(|(c, _)| c.kind);
+    if heat > 0.0 || cloud.is_some() {
+        if let Ok((mut text, mut color)) = gravity_text_query.single_mut() {
+            (text.0, color.0) = match cloud {
+                _ if heat > 0.0 => (format!("HULL BURNING {:.0}%", (heat * 100.0).max(1.0)), Color::srgb(1.0, 0.35, 0.15)),
+                Some(k) => (k.name().to_string(), match k {
+                    crate::celestial::nebula::CloudKind::Dust => Color::srgb(0.85, 0.68, 0.50),
+                    crate::celestial::nebula::CloudKind::Ion => Color::srgb(0.66, 0.66, 1.0),
+                    crate::celestial::nebula::CloudKind::Gas => Color::srgb(1.0, 0.60, 0.68),
+                }),
+                None => return,
+            };
+        }
+        return;
+    }
 
     // Gravity indicator
     if let Ok((mut text, mut text_color)) = gravity_text_query.single_mut() {
@@ -3035,7 +3057,9 @@ fn spawn_main_menu(mut commands: Commands) {
         // The picture, filling the screen; black until it's painted.
         parent.spawn((
             Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() },
-            ImageNode { color: Color::NONE, ..default() },
+            // Stretched, not fitted: it is painted 16:9, and on a 16:10 screen
+            // fitting it left black bands over and under it.
+            ImageNode { color: Color::NONE, image_mode: NodeImageMode::Stretch, ..default() },
             nebula::MenuNebula::paint(seed, level),
             Pickable::IGNORE,
         ));

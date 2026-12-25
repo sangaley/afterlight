@@ -7,8 +7,9 @@ use super::new_projectiles::MissileProjectile;
 // Prevents runaway entity spawning from breaking performance.
 // ============================================================================
 
-/// Max projectiles alive at once (kinetic + missiles combined)
-pub const MAX_PROJECTILES: usize = 1000;
+/// Max projectiles alive at once (kinetic + missiles combined). 1,000 when a
+/// round lived four seconds at most; they fly two or three times as long now.
+pub const MAX_PROJECTILES: usize = 2000;
 
 /// Max blocks on the player ship. Was 250, then 500; ships are meant to run
 /// to capitals of ~4,000 blocks now (the faction capitals are already 1,400

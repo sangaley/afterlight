@@ -123,10 +123,14 @@ impl StarSizeClass {
 
     pub fn radius(&self) -> f32 {
         match self {
-            Self::Dwarf => 40_000.0,
-            Self::Main => 80_000.0,
-            Self::Giant => 120_000.0,
-            Self::Supergiant => 150_000.0,
+            // About three times what they were (40-150 km), at the
+            // playtester's call: a sun should be the biggest thing there is.
+            // Everything round one is laid out from its own radius
+            // (celestial::sun), so these can be changed on their own.
+            Self::Dwarf => 120_000.0,
+            Self::Main => 220_000.0,
+            Self::Giant => 320_000.0,
+            Self::Supergiant => 400_000.0,
         }
     }
 

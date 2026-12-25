@@ -101,7 +101,9 @@ const GOLDEN_ANGLE: f32 = 2.399_963;
 /// pilot, never enough to trap one. Not two radii: some stations sit closer
 /// in than that (Ostra's is at 1.6), and a record by the station has to be
 /// allowed where the station itself is.
-const STAR_KEEP_OUT_RADII: f32 = 1.5;
+///
+/// Also as far as the star's eruptions reach.
+const STAR_KEEP_OUT_RADII: f32 = 1.0 + super::sun::WAVE_REACH;
 
 /// How far `KeepClear::settle` moves a blocked point outward per try.
 const SETTLE_STEP: f32 = 2_000.0;

@@ -135,7 +135,7 @@ fn spawn_radar_display(commands: &mut Commands) {
                 width: Val::Px(radar_size),
                 height: Val::Px(radar_size),
                 ..default()
-            }, BackgroundColor(Color::srgba(0.0, 0.1, 0.0, 0.7)), ZIndex(50)),
+            }, BackgroundColor(Color::srgba(0.0, 0.1, 0.0, 0.7)), ZIndex(45)),
         RadarDisplay,
     )).with_children(|parent| {
         // Title
@@ -190,7 +190,7 @@ pub fn update_radar(
     camera_query: Query<&Projection, With<MainCamera>>,
     stations: Res<SystemStations>,
     mut commands: Commands,
-    (standing, ecm): (Res<crate::diplomacy::FactionStanding>, Option<Res<crate::ai_ship::ecm::Ecm>>),
+    (standing, ecm, streaming): (Res<crate::diplomacy::FactionStanding>, Option<Res<crate::ai_ship::ecm::Ecm>>, Res<crate::celestial::resources::SystemStreamingManager>),
 ) {
     if !sweep_state.display_visible {
         return;
@@ -276,7 +276,7 @@ pub fn update_radar(
                         width: Val::Px(blip_size),
                         height: Val::Px(blip_size),
                         ..default()
-                    }, BackgroundColor(blip_color), ZIndex(51)),
+                    }, BackgroundColor(blip_color), ZIndex(46)),
                 RadarBlip {
                     lifetime: Timer::from_seconds(4.0, TimerMode::Once),
                 },
@@ -310,7 +310,7 @@ pub fn update_radar(
                         width: Val::Px(6.0),
                         height: Val::Px(6.0),
                         ..default()
-                    }, BackgroundColor(Color::srgb(0.2, 0.8, 1.0)), ZIndex(51)),
+                    }, BackgroundColor(Color::srgb(0.2, 0.8, 1.0)), ZIndex(46)),
                 RadarBlip {
                     lifetime: Timer::from_seconds(4.0, TimerMode::Once),
                 },
@@ -348,7 +348,7 @@ pub fn update_radar(
                     width: Val::Px(8.0),
                     height: Val::Px(8.0),
                     ..default()
-                }, BackgroundColor(Color::srgb(0.25, 1.0, 0.35)), ZIndex(51)),
+                }, BackgroundColor(Color::srgb(0.25, 1.0, 0.35)), ZIndex(46)),
             RadarBlip {
                 lifetime: Timer::from_seconds(4.0, TimerMode::Once),
             },
@@ -364,7 +364,7 @@ pub fn update_radar(
                 bounty_ship_query.iter()
                     .find(|(_, b)| b.0 == *target_id)
                     .map(|(t, _)| t.translation.truncate())
-                    .or_else(|| sim.bounty_position(*target_id))
+                    .or_else(|| streaming.loaded_system.and_then(|h| sim.bounty_position_in(*target_id, h)))
             }
             _ => None,
         })
@@ -395,7 +395,7 @@ pub fn update_radar(
                     width: Val::Px(10.0),
                     height: Val::Px(10.0),
                     ..default()
-                }, BackgroundColor(Color::srgb(1.0, 0.15, 0.15)), ZIndex(52)),
+                }, BackgroundColor(Color::srgb(1.0, 0.15, 0.15)), ZIndex(47)),
             RadarBlip {
                 lifetime: Timer::from_seconds(4.0, TimerMode::Once),
             },
@@ -455,7 +455,7 @@ pub fn update_radar(
                     width: Val::Px(size),
                     height: Val::Px(size),
                     ..default()
-                }, BackgroundColor(color), ZIndex(51)),
+                }, BackgroundColor(color), ZIndex(46)),
             RadarShipDot(ship),
         )).insert(ChildOf(radar_entity));
     }

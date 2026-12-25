@@ -191,7 +191,7 @@ const PROMPT_REARM: f32 = 1.5;
 /// their type ("Vesper Trade Hub"), and appending it again read
 /// "Vesper Trade Hub (Trade Hub)".
 fn dock_prompt(name: &str, kind: &str) -> String {
-    if name.ends_with(kind) {
+    if name.trim_end_matches(" II").ends_with(kind) {
         format!("{name} in range - press F to dock")
     } else {
         format!("{name} ({kind}) in range - press F to dock")
@@ -204,7 +204,12 @@ pub fn station_display_name(index: usize) -> String {
         return "Haven Station".to_string();
     }
     let system_id = (index / STATIONS_PER_SYSTEM) as u32;
-    format!("{} {}", system_display_name(system_id), station_type_name(station_type(index)))
+    let kind = station_type(index);
+    // The second of a kind in one system is its "II": two "Calder Military
+    // Outpost"s 800 km apart could only be told apart by the distance.
+    let first = index / STATIONS_PER_SYSTEM * STATIONS_PER_SYSTEM;
+    let twin = (first.max(1)..index).any(|i| station_type(i) == kind);
+    format!("{} {}{}", system_display_name(system_id), station_type_name(kind), if twin { " II" } else { "" })
 }
 
 /// Deterministic station layout for one system. Stations are pushed far out
@@ -242,6 +247,10 @@ pub fn station_sites(def: &StarSystemDef) -> Vec<StationSite> {
     sites
 }
 
+/// How far past the reach of its sun (celestial::sun::wave_edge) the nearest
+/// a station is put.
+pub const STATIONS_FROM: f32 = 150_000.0;
+
 fn compute_station_sites(def: &StarSystemDef) -> Vec<StationSite> {
     let roll = crate::celestial::galaxy::system_roll(def);
     let planets = roll.planet_paths();
@@ -259,9 +268,10 @@ fn compute_station_sites(def: &StarSystemDef) -> Vec<StationSite> {
             } else {
                 let n = index as f32;
                 let angle = n * 2.399963; // golden angle, radians
-                // 180k-420k out to begin with, far enough apart that two
-                // stations never share a screen.
-                let radius = 180_000.0 + ((n * 0.6180339).fract()) * 240_000.0;
+                // Well past the sun's reach to begin with, and up to 240 km
+                // further: far enough apart that two stations never share a
+                // screen.
+                let radius = crate::celestial::sun::past_the_sun(def, STATIONS_FROM) + ((n * 0.6180339).fract()) * 240_000.0;
                 keep_clear.nudge(
                     def.local_center + Vec2::new(angle.cos(), angle.sin()) * radius,
                     station_extent(index) + DOCK_MARGIN,
@@ -1085,6 +1095,22 @@ pub fn station_docking(
             duration: 5.0,
         });
         next_state.set(GameState::StationDocked);
+    }
+}
+
+#[cfg(test)]
+mod twin_name_tests {
+    use super::*;
+
+    /// No two stations of one system share a name.
+    #[test]
+    fn stations_in_a_system_have_their_own_names() {
+        for system in 0..TOTAL_STATION_SLOTS / STATIONS_PER_SYSTEM {
+            let names: Vec<String> = (0..STATIONS_PER_SYSTEM).map(|slot| station_display_name(system * STATIONS_PER_SYSTEM + slot)).collect();
+            let distinct: std::collections::HashSet<&String> = names.iter().collect();
+            assert_eq!(distinct.len(), names.len(), "{names:?}");
+        }
+        assert_eq!(dock_prompt("Calder Military Outpost II", "Military Outpost"), "Calder Military Outpost II in range - press F to dock");
     }
 }
 

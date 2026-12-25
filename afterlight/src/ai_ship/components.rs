@@ -583,6 +583,35 @@ pub struct SavedWorld {
 }
 
 impl SavedWorld {
+    /// Put everyone somewhere else: `to(system, position)`. Where they are,
+    /// where they are going and where they are based, for a save whose
+    /// systems are laid out differently now.
+    pub fn move_everyone(&mut self, to: impl Fn(u32, Vec2) -> Vec2) {
+        for s in &mut self.ships {
+            let id = s.system_id;
+            for at in [&mut s.destination, &mut s.home_zone] {
+                *at = to(id, *at);
+            }
+            // One in a fleet keeps its place in the formation.
+            if s.fleet == 0 {
+                s.position = to(id, s.position);
+            }
+        }
+        for f in &mut self.fleets {
+            let id = f.system_id;
+            f.position = to(id, f.position);
+            f.destination = to(id, f.destination);
+            f.home_zone = to(id, f.home_zone);
+            f.route.iter_mut().for_each(|at| *at = to(id, *at));
+            f.depart = f.depart.map(|at| to(id, at));
+            // Its orders name places that have moved: it is given new ones.
+            f.order = None;
+            for s in self.ships.iter_mut().filter(|s| s.fleet == f.id && s.fleet != 0) {
+                s.position = f.position + Vec2::from_angle(f.heading).rotate(s.slot);
+            }
+        }
+    }
+
     fn snapshot_ships(&self) -> Vec<SimulatedShip> {
         self.ships.iter().cloned().map(|mut s| {
             s.spawned = false;
@@ -868,6 +897,11 @@ impl WorldSimulation {
     /// (i.e. hasn't been despawned/reset). Used for the live map marker.
     pub fn bounty_position(&self, bounty_id: u32) -> Option<Vec2> {
         self.ships.iter().find(|s| s.bounty_id == Some(bounty_id)).map(|s| s.position)
+    }
+
+    /// The same, for a target in this system only.
+    pub fn bounty_position_in(&self, bounty_id: u32, system: u32) -> Option<Vec2> {
+        self.ships.iter().find(|s| s.bounty_id == Some(bounty_id) && s.system_id == system).map(|s| s.position)
     }
 
     /// Frees a bounty tag without touching the ship otherwise — called when

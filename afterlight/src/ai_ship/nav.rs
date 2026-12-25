@@ -173,12 +173,12 @@ impl NavBodies {
     }
 }
 
-/// The star, planets and stations of a system at galaxy time `t`, worked out
+/// The star (as far out as it burns), planets and stations of a system at galaxy time `t`, worked out
 /// from its seed alone: the same answer whether or not it is loaded.
 /// `station_reach` says how far the station with a given index reaches.
 pub fn system_bodies(def: &StarSystemDef, t: f32, station_reach: impl Fn(usize) -> f32) -> Vec<NavBody> {
     let roll = crate::celestial::galaxy::system_roll(def);
-    let mut out = vec![NavBody { center: def.local_center, radius: roll.star_radius(), vel: Vec2::ZERO, solid: true }];
+    let mut out = vec![NavBody { center: def.local_center, radius: crate::celestial::sun::heat_edge(roll.star_radius()), vel: Vec2::ZERO, solid: true }];
     for planet in &roll.planets {
         let at = planet.offset_at(t);
         out.push(NavBody { center: def.local_center + at, radius: planet.radius, vel: planet.offset_at(t + 1.0) - at, solid: true });
@@ -757,7 +757,7 @@ mod nav_tests {
         let roll = crate::celestial::galaxy::system_roll(system);
         let bodies = system_bodies(system, 1_234.0, crate::world::home_base::station_extent);
         assert_eq!(bodies.len(), 1 + roll.planets.len() + crate::world::home_base::STATIONS_PER_SYSTEM);
-        assert!(bodies[0].solid && bodies[0].center == system.local_center && bodies[0].radius == roll.star_radius());
+        assert!(bodies[0].solid && bodies[0].center == system.local_center && bodies[0].radius == crate::celestial::sun::heat_edge(roll.star_radius()));
         for (body, planet) in bodies[1..].iter().zip(&roll.planets) {
             let from_star = body.center.distance(system.local_center);
             let (near, far) = (planet.orbit_distance * (1.0 - planet.eccentricity), planet.orbit_distance * (1.0 + planet.eccentricity));

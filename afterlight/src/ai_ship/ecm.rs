@@ -59,9 +59,16 @@ pub fn ai_ecm_system(
     // What each hull carries, counted twice a second rather than every frame:
     // a battle can hold dozens of hulls of thousands of blocks each.
     mut kit: Local<(f32, HashMap<Entity, (u32, bool)>)>,
+    // An ion storm jams like a jammer, and dust hides a hull like a coating.
+    clouds: Option<Res<crate::celestial::nebula::Clouds>>,
 ) {
     ecm.fields.clear();
     ecm.hidden.clear();
+    if let Some(clouds) = &clouds {
+        for c in clouds.here.iter().filter(|c| c.kind == crate::celestial::nebula::CloudKind::Ion) {
+            ecm.fields.extend(c.lobes.iter().map(|(at, r)| (c.center + *at, r * 0.65, Entity::PLACEHOLDER)));
+        }
+    }
     kit.0 -= time.delta_secs();
     let recount = kit.0 <= 0.0;
     if recount {
@@ -85,7 +92,7 @@ pub fn ai_ecm_system(
             }
             (jammers, coated)
         });
-        if coated {
+        if coated || clouds.as_ref().is_some_and(|c| c.hides(tf.translation.truncate())) {
             ecm.hidden.insert(ship);
         }
 

@@ -134,6 +134,56 @@ pub fn keep_range(
     }
 }
 
+/// How far off its place beside a wreck the ship lets itself get before it
+/// asks for full speed back to it.
+const PLACE_SPEED: f32 = 250.0;
+
+/// Thrust, as a share of full, that keeps a ship at `place` beside something
+/// moving at `with`.
+pub fn station_thrust(at: Vec2, vel: Vec2, place: Vec2, with: Vec2) -> Vec2 {
+    let want = with + ((place - at) * SPEED_PER_UNIT).clamp_length_max(PLACE_SPEED);
+    ((want - vel) / FULL_THRUST_AT * 3.0).clamp_length_max(1.0)
+}
+
+/// While a salvage detail is out and nobody is steering, the ship stays where
+/// it is beside the wreck.
+///
+/// A star pulls the ship and not the wrecks, and a wreck still has the way on
+/// it that it died with, so a parked ship slid off its wreck in under a
+/// minute and the detail came home with nearly nothing. Any WASD moves it; let
+/// go, and it holds the new spot.
+pub fn hold_by_wreck(
+    keep: Res<KeepRange>,
+    mut input: ResMut<InputState>,
+    me: Query<(&GlobalTransform, &Velocity), With<Ship>>,
+    hands: Query<&crate::crew::eva_salvage::EvaSalvaging>,
+    places: Query<&GlobalTransform, Without<Ship>>,
+    time: Res<Time>,
+    // The wreck, where it was last frame, and the ship's place beside it.
+    mut held: Local<Option<(Entity, Vec2, Vec2)>>,
+) {
+    let steering = input.movement != Vec2::ZERO || input.brake;
+    let wreck = hands.iter().next().map(|h| h.wreck);
+    let (Some(wreck), false, None) = (wreck, steering, keep.ship) else {
+        *held = None;
+        return;
+    };
+    let (Ok((gt, vel)), Ok(there)) = (me.single(), places.get(wreck)) else {
+        *held = None;
+        return;
+    };
+    let (at, there, dt) = (gt.translation().truncate(), there.translation().truncate(), time.delta_secs());
+    let (was, beside) = match *held {
+        Some((of, was, beside)) if of == wreck => (was, beside),
+        _ => (there, at - there),
+    };
+    *held = Some((wreck, there, beside));
+    if dt <= 0.0 {
+        return;
+    }
+    input.autopilot = station_thrust(at, vel.0, there + beside, (there - was) / dt);
+}
+
 /// A faint ring round the target at the distance being held.
 pub fn draw_keep_range(
     mut gizmos: Gizmos,
@@ -154,6 +204,25 @@ pub fn draw_keep_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A star pulling at the ship, a wreck drifting off: parked beside it for
+    /// two minutes, it is still beside it.
+    #[test]
+    fn a_ship_working_a_wreck_stays_by_it() {
+        const FULL: f32 = 90.0;
+        let (dt, pull, drift) = (1.0 / 60.0, Vec2::new(18.0, -9.0), Vec2::new(-60.0, 25.0));
+        let (mut at, mut vel, mut wreck) = (Vec2::ZERO, Vec2::new(120.0, 0.0), Vec2::new(1500.0, 400.0));
+        let beside = at - wreck;
+        let mut worst: f32 = 0.0;
+        for _ in 0..(120.0 / dt) as usize {
+            vel += (station_thrust(at, vel, wreck + beside, drift) * FULL + pull) * dt;
+            at += vel * dt;
+            wreck += drift * dt;
+            worst = worst.max((at - wreck - beside).length());
+        }
+        assert!(worst < 600.0, "slid {worst} off");
+        assert!((at - wreck - beside).length() < 250.0, "settled {} off", (at - wreck - beside).length());
+    }
 
     #[test]
     fn it_holds_inside_its_reach_and_off_the_other_hull() {

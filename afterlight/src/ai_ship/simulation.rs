@@ -454,7 +454,7 @@ pub fn jump_in_point(
     });
     match other {
         Some(other) => super::traffic::jump_point(system, other, 1.0),
-        None => super::traffic::clear_point(system, system.local_center + Vec2::X * 90_000.0, 6_000.0),
+        None => super::traffic::clear_point(system, system.local_center + Vec2::X * crate::celestial::sun::past_the_sun(system, 60_000.0), 6_000.0),
     }
 }
 
@@ -465,7 +465,7 @@ pub fn depart_point(galaxy: &crate::celestial::resources::GalaxyMap, system: &cr
         .filter_map(|id| galaxy.systems.iter().find(|s| s.id == id))
         .map(|other| super::traffic::jump_point(system, other, 1.0))
         .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)))
-        .unwrap_or_else(|| super::traffic::clear_point(system, system.local_center + (from - system.local_center).normalize_or(Vec2::X) * 90_000.0, 6_000.0))
+        .unwrap_or_else(|| super::traffic::clear_point(system, system.local_center + (from - system.local_center).normalize_or(Vec2::X) * crate::celestial::sun::past_the_sun(system, 60_000.0), 6_000.0))
 }
 
 /// Show the jumps: the player's own drive flash, one ring to a fleet, for
@@ -647,7 +647,7 @@ pub fn refill_system(
         if !unseen(at) {
             continue;
         }
-        let edge = system.local_center + Vec2::from_angle(rng.gen_range(0.0..std::f32::consts::TAU)) * rng.gen_range(OPEN_HOLDING_RANGE);
+        let edge = system.local_center + Vec2::from_angle(rng.gen_range(0.0..std::f32::consts::TAU)) * rng.gen_range(open_holding_range(system));
         let home = clear_in_system(system, edge, HOLDING_CLEAR, &stations);
         let (mut fleet, members) = super::fleet::new_fleet(neighbour, kind, &hulls, system.id, at, home, template.radius * 1.5, rng);
         fleet.destination = home;
@@ -669,10 +669,10 @@ fn spawn_haunt(sim: &mut WorldSimulation, system: &crate::celestial::resources::
     for kind in [FleetKind::BattleGroup, FleetKind::Patrol] {
         let mut held = super::fleet::Held::new();
         let Some(hulls) = super::fleet::compose(boss, kind, rng, &mut held) else { continue };
-        let edge = system.local_center + Vec2::from_angle(rng.gen_range(0.0..std::f32::consts::TAU)) * rng.gen_range(OPEN_HOLDING_RANGE);
+        let edge = system.local_center + Vec2::from_angle(rng.gen_range(0.0..std::f32::consts::TAU)) * rng.gen_range(open_holding_range(system));
         let home = arrival_point(system, you, clear_in_system(system, edge, HOLDING_CLEAR, &stations), HOLDING_CLEAR);
         let (mut fleet, members) =
-            super::fleet::new_fleet(boss, kind, &hulls, system.id, home, system.local_center, OPEN_HOLDING_RANGE.end, rng);
+            super::fleet::new_fleet(boss, kind, &hulls, system.id, home, system.local_center, open_holding_range(system).end, rng);
         fleet.destination = patrol_waypoint(rng, system.local_center, fleet.patrol_radius);
         sent += members.len();
         sim.add_fleet(fleet, members);
@@ -904,7 +904,7 @@ fn spawn_visitors(sim: &mut WorldSimulation, system: &crate::celestial::resource
     // Out on the open bearings, away from the owner's cluster point and its
     // stations: the edge of the system, where a border is.
     let edge = |rng: &mut rand::rngs::ThreadRng| {
-        system.local_center + Vec2::from_angle(rng.gen_range(0.0..std::f32::consts::TAU)) * rng.gen_range(OPEN_HOLDING_RANGE)
+        system.local_center + Vec2::from_angle(rng.gen_range(0.0..std::f32::consts::TAU)) * rng.gen_range(open_holding_range(system))
     };
     let stations: Vec<Vec2> = crate::world::home_base::station_sites(system).iter().map(|s| s.pos).collect();
     for &neighbour in borders {
@@ -959,10 +959,15 @@ fn holding_quotas(count: usize, holdings: usize) -> Vec<usize> {
 /// round a station is something you meet.
 const STATION_PICKET: std::ops::Range<f32> = 30_000.0..55_000.0;
 
-/// Holdings out on open bearings, and how far from the star. Past the largest
-/// star (150 km radius) with room to spare.
+/// Holdings out on open bearings, and how far past the star's reach.
 const OPEN_HOLDINGS: usize = 3;
-const OPEN_HOLDING_RANGE: std::ops::Range<f32> = 250_000.0..450_000.0;
+const OPEN_HOLDINGS_PAST: std::ops::Range<f32> = 130_000.0..330_000.0;
+
+/// How far from its star's middle a system's open holdings lie.
+fn open_holding_range(system: &crate::celestial::resources::StarSystemDef) -> std::ops::Range<f32> {
+    let from = crate::celestial::sun::past_the_sun(system, 0.0);
+    from + OPEN_HOLDINGS_PAST.start..from + OPEN_HOLDINGS_PAST.end
+}
 
 /// Where a system's faction keeps its ships: its cluster point first, then a
 /// picket off each station, then patrols on open bearings. None closer than
@@ -980,7 +985,7 @@ fn faction_holdings(system: &crate::celestial::resources::StarSystemDef, rng: &m
     }
     for _ in 0..OPEN_HOLDINGS {
         let bearing = rng.gen_range(0.0..std::f32::consts::TAU);
-        holdings.push(system.local_center + Vec2::from_angle(bearing) * rng.gen_range(OPEN_HOLDING_RANGE));
+        holdings.push(system.local_center + Vec2::from_angle(bearing) * rng.gen_range(open_holding_range(system)));
     }
     holdings.into_iter().map(|h| clear_in_system(system, h, HOLDING_CLEAR, &stations)).collect()
 }

@@ -33,8 +33,9 @@ fn active_bounty_positions(
     contract_state: &ContractState,
     sim: &WorldSimulation,
     bounty_ship_query: &Query<(&Transform, &BountyTarget), With<AiShip>>,
+    here: Option<u32>,
 ) -> Vec<Vec2> {
-    active_bounty_positions_with_id(contract_state, sim, bounty_ship_query)
+    active_bounty_positions_with_id(contract_state, sim, bounty_ship_query, here)
         .into_iter()
         .map(|(pos, _)| pos)
         .collect()
@@ -43,10 +44,15 @@ fn active_bounty_positions(
 /// Same as `active_bounty_positions` but keeps the bounty_id alongside each
 /// position — used by the full map to visually distinguish "your" bounty
 /// target(s) from ordinary hostile traffic.
+///
+/// Only those in system `here`: a position is in its own system's space, so a
+/// target two jumps off used to pull the arrow toward an empty spot in this
+/// one.
 pub fn active_bounty_positions_with_id(
     contract_state: &ContractState,
     sim: &WorldSimulation,
     bounty_ship_query: &Query<(&Transform, &BountyTarget), With<AiShip>>,
+    here: Option<u32>,
 ) -> Vec<(Vec2, u32)> {
     contract_state.active_contracts.iter()
         .filter_map(|c| match &c.objective {
@@ -54,7 +60,7 @@ pub fn active_bounty_positions_with_id(
                 let pos = bounty_ship_query.iter()
                     .find(|(_, b)| b.0 == *target_id)
                     .map(|(t, _)| t.translation.truncate())
-                    .or_else(|| sim.bounty_position(*target_id));
+                    .or_else(|| here.and_then(|h| sim.bounty_position_in(*target_id, h)));
                 pos.map(|p| (p, *target_id))
             }
             _ => None,
@@ -103,12 +109,13 @@ pub fn update_bounty_arrow(
     contract_state: Res<ContractState>,
     sim: Res<WorldSimulation>,
     bounty_ship_query: Query<(&Transform, &BountyTarget), With<AiShip>>,
+    streaming: Res<crate::celestial::resources::SystemStreamingManager>,
 ) {
     let Ok((ship_transform, collider)) = ship_query.single() else { return };
     let Ok((mut arrow_transform, mut vis)) = arrow_query.single_mut() else { return };
     let ship_pos = ship_transform.translation.truncate();
 
-    let targets = active_bounty_positions(&contract_state, &sim, &bounty_ship_query);
+    let targets = active_bounty_positions(&contract_state, &sim, &bounty_ship_query, streaming.loaded_system);
 
     let Some(nearest) = targets.iter().min_by(|a, b| {
         ship_pos.distance_squared(**a)

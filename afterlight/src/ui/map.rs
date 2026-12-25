@@ -271,6 +271,8 @@ struct SceneSystem {
     haunted: bool,
     contested: bool,
     hostile: bool,
+    /// 1 to 20 (celestial::territory::difficulty); None once the dark has it.
+    difficulty: Option<u32>,
     here: bool,
     /// How far the Cascade has it (narrative::front): 1.0 taken.
     dark: f32,
@@ -282,6 +284,8 @@ struct SceneSystem {
     planets: Vec<ScenePlanet>,
     stations: Vec<SceneStation>,
     ships: Vec<SceneShips>,
+    /// Nebulas you can fly into (celestial::nebula).
+    clouds: Vec<crate::celestial::nebula::Cloud>,
 }
 
 #[derive(Default)]
@@ -449,6 +453,7 @@ fn veil(sys: &mut SceneSystem) {
     sys.hostile = false;
     sys.stations.clear();
     sys.ships.clear();
+    sys.clouds.clear();
     sys.brief = vec![
         BriefLine { text: "Uncharted".into(), color: C::TEXT_MUTED, lead: true },
         BriefLine { text: "Whose it is, and how hard, you'll hear at a port or by going.".into(), color: C::TEXT_MUTED, lead: false },
@@ -463,6 +468,7 @@ fn forget(sys: &mut SceneSystem, how_much: crate::narrative::news::Forgot) {
     sys.planets.clear();
     sys.stations.clear();
     sys.orbits.clear();
+    sys.clouds.clear();
     let second = if how_much == Forgot::Name {
         sys.name = String::new();
         "You can't remember what it was called."
@@ -520,6 +526,7 @@ fn chart_system(sys: &StarSystemDef, galaxy_map: &GalaxyMap, standing: &FactionS
         contested: war.contest(sys.id).is_some_and(|c| c.claims.iter().any(|(_, share)| *share >= 25.0)),
         // A taken system threatens nobody any more; it's simply gone.
         hostile: !crate::narrative::front::is_taken(sys) && standing.system_hostile(sys),
+        difficulty: crate::celestial::territory::difficulty(sys),
         here,
         dark: sys.dark,
         brief: system_brief(sys, galaxy_map, standing, war),
@@ -529,6 +536,7 @@ fn chart_system(sys: &StarSystemDef, galaxy_map: &GalaxyMap, standing: &FactionS
         planets,
         stations,
         ships: Vec::new(),
+        clouds: if crate::narrative::front::is_taken(sys) { Vec::new() } else { crate::celestial::nebula::clouds_of(sys) },
     }
 }
 
@@ -759,7 +767,7 @@ fn gather_scene(world: &MapWorld, dash: Option<Vec2>, jump: Option<GalaxyWarpTar
             });
         }
         // Your hunts: the nearest group to each active bounty carries the mark.
-        for (pos, _) in crate::contracts::bounty_nav::active_bounty_positions_with_id(&world.contracts, &world.sim, &world.bounty_ships) {
+        for (pos, _) in crate::contracts::bounty_nav::active_bounty_positions_with_id(&world.contracts, &world.sim, &world.bounty_ships, Some(sys.id)) {
             if let Some(group) = sys.ships.iter_mut()
                 .filter(|g| g.world.distance(pos) < 40_000.0)
                 .min_by(|a, b| a.world.distance(pos).total_cmp(&b.world.distance(pos)))
@@ -1253,9 +1261,32 @@ fn jump_price(from: Vec2, to: Vec2) -> f32 {
     interstellar_fuel_cost(from.distance(to) / GALAXY_RADIUS)
 }
 
+/// The colour of a difficulty number: green, yellow, orange, red.
+fn difficulty_color(level: u32) -> Color {
+    match level {
+        0..=4 => Color::srgb(0.45, 0.88, 0.52),
+        5..=9 => Color::srgb(0.95, 0.85, 0.35),
+        10..=14 => Color::srgb(1.0, 0.58, 0.22),
+        _ => Color::srgb(1.0, 0.32, 0.28),
+    }
+}
+
+/// A nebula's colour on the map: near what it is out there.
+fn cloud_color(kind: crate::celestial::nebula::CloudKind) -> Color {
+    use crate::celestial::nebula::CloudKind::*;
+    match kind {
+        Dust => Color::srgb(0.80, 0.62, 0.44),
+        Ion => Color::srgb(0.56, 0.54, 1.0),
+        Gas => Color::srgb(0.98, 0.50, 0.60),
+    }
+}
+
 fn system_tip(scene: &Scene, sys: &SceneSystem) -> Vec<String> {
     let owner = sys.owner.map_or("Nobody's space", faction_display_name);
     let mut tip = vec![sys.name.clone(), owner.to_string()];
+    if let Some(level) = sys.difficulty {
+        tip.push(format!("Difficulty {level} of {}", crate::celestial::territory::HARDEST));
+    }
     if sys.hostile {
         tip.push("HOSTILE".to_string());
     }
@@ -1743,6 +1774,18 @@ fn paint(p: &mut ChildSpawnerCommands, scene: &Scene, cam: MapCam, stage: Vec2, 
         }
     }
 
+    // How hard each one is, over its star. Placed before any name, so a
+    // crowded corner loses a name before it loses a number.
+    if open < 0.65 {
+        for sys in &scene.systems {
+            let at = cam.to_px(sys.galaxy, stage);
+            let Some(level) = sys.difficulty.filter(|_| paint.on_stage(at, 20.0)) else { continue };
+            let words = level.to_string();
+            let over = at + Vec2::new(-Painter::label_width(&words, F::BODY_SMALL) / 2.0 + 4.0, -27.0);
+            paint.label(&words, over, F::BODY_SMALL, faded(difficulty_color(level), 1.0 - open), &mut placed);
+        }
+    }
+
     for sys in order {
         let at = cam.to_px(sys.galaxy, stage);
         if !paint.on_stage(at, disc_px + 40.0) {
@@ -1787,6 +1830,29 @@ fn paint(p: &mut ChildSpawnerCommands, scene: &Scene, cam: MapCam, stage: Vec2, 
         // Inside it.
         if open <= 0.02 {
             continue;
+        }
+        // Its nebulas, under everything in it, named in their own colour.
+        for cloud in &sys.clouds {
+            let color = cloud_color(cloud.kind);
+            for (off, reach) in &cloud.lobes {
+                let px = cam.to_px(sys.frame.to_galaxy(cloud.center + *off), stage);
+                let radius = (reach * sys.frame.squeeze * cam.scale * 1.15).max(3.0);
+                if paint.on_stage(px, radius) {
+                    paint.glow(px, radius, color, 0.20 * open);
+                }
+            }
+            let px = cam.to_px(sys.frame.to_galaxy(cloud.center), stage);
+            if open < 0.5 || !paint.on_stage(px, 60.0) {
+                continue;
+            }
+            let name = cloud.kind.name();
+            paint.label(name, px + Vec2::new(-Painter::label_width(name, F::TINY) / 2.0, -5.0), F::TINY, faded(color, 0.9 * open), &mut placed);
+            spots.push(Hotspot {
+                px,
+                radius: 14.0,
+                pick: if sys.here { MapPick::Point(cloud.center) } else { MapPick::System(sys.id) },
+                tip: vec![name.to_string(), cloud.kind.does().to_string()],
+            });
         }
         if layers.orbits {
             let color = faded(MAP_ORBIT, open);
@@ -2212,10 +2278,19 @@ fn panel_system(p: &mut ChildSpawnerCommands, scene: &Scene, sys: &SceneSystem) 
     };
     heading(p, over, &sys.name);
     paint_brief(p, sys);
+    if let Some(level) = sys.difficulty {
+        fact(p, "Difficulty", format!("{level} of {}", crate::celestial::territory::HARDEST), difficulty_color(level));
+    }
     section(p, "In it");
     fact(p, "Star", sys.star.clone(), C::TEXT_PRIMARY);
     fact(p, "Planets", format!("{}", sys.planets.len()), C::TEXT_PRIMARY);
     fact(p, "Stations", format!("{}", sys.stations.len()), C::TEXT_PRIMARY);
+    if !sys.clouds.is_empty() {
+        let mut kinds: Vec<&str> = sys.clouds.iter().map(|c| c.kind.name()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        fact(p, "Nebulas", kinds.join(", "), C::TEXT_PRIMARY);
+    }
     let ships: usize = sys.ships.iter().map(|s| s.count).sum();
     if ships == 0 {
         fact(p, "Ships", "No reports", C::TEXT_MUTED);

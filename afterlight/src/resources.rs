@@ -1939,7 +1939,7 @@ pub struct SaveData {
 impl Default for SaveData {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: crate::celestial::sun::BIG_SUNS,
             paint: None,
             haven_berths: Vec::new(),
             slot_info: SaveSlotInfo {

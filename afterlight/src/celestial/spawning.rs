@@ -138,6 +138,23 @@ impl SystemRoll {
     }
 }
 
+/// What kind of star a system has: the first draw of its stream.
+pub fn roll_star_class(rng: &mut impl Rng) -> StarSizeClass {
+    match rng.gen_range(0..10) {
+        0..=3 => StarSizeClass::Dwarf,
+        4..=7 => StarSizeClass::Main,
+        8 => StarSizeClass::Giant,
+        _ => StarSizeClass::Supergiant,
+    }
+}
+
+/// How far either side of its circle a planet's path may stray. The rolled
+/// eccentricity goes up to 0.3, which was a few tens of km when orbits
+/// started 120 km out; on orbits twice that wide it would carry a world
+/// through its neighbour's lane, or its sun. Less than half the narrowest
+/// gap, so no two paths ever meet.
+pub(crate) const MAX_SWING: f32 = 38_000.0;
+
 /// Every draw `spawn_star_system` makes, in the order it has always made
 /// them, with no Bevy world involved.
 ///
@@ -154,13 +171,7 @@ impl SystemRoll {
 /// the galaxy. Cosmetic rolls are kept even though only the spawner uses
 /// them, for the same reason.
 pub fn roll_star_system(rng: &mut impl Rng) -> SystemRoll {
-    // Pick star class based on seed
-    let star_class = match rng.gen_range(0..10) {
-        0..=3 => StarSizeClass::Dwarf,
-        4..=7 => StarSizeClass::Main,
-        8 => StarSizeClass::Giant,
-        _ => StarSizeClass::Supergiant,
-    };
+    let star_class = roll_star_class(rng);
     let flare_threshold = rng.gen_range(0.7..0.95);
 
     // Generate 2-6 planets
@@ -168,8 +179,8 @@ pub fn roll_star_system(rng: &mut impl Rng) -> SystemRoll {
     let mut planets = Vec::with_capacity(planet_count);
 
     // Walking frontier for orbit placement: the outer edge of what has been
-    // placed so far, starting at the star's own surface.
-    let mut orbit_frontier = star_class.radius();
+    // placed so far, starting clear of the star's heat and eruptions.
+    let mut orbit_frontier = star_class.radius() + super::sun::room_round(star_class.radius());
     let mut prev_radius = 0.0f32;
 
     for i in 0..planet_count {
@@ -198,7 +209,7 @@ pub fn roll_star_system(rng: &mut impl Rng) -> SystemRoll {
         let orbit_distance = orbit_frontier;
         prev_radius = planet_radius;
         let period = orbital_period(orbit_distance) * rng.gen_range(0.88..1.12);
-        let eccentricity = rng.gen_range(0.0..0.3);
+        let eccentricity = rng.gen_range(0.0f32..0.3).min(MAX_SWING / orbit_distance);
         let phase = rng.gen_range(0.0..std::f32::consts::TAU);
         let clockwise = rng.gen_bool(0.5);
         let sprite = planet_sprite_path(planet_type, rng);

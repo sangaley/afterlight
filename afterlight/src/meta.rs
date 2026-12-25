@@ -325,7 +325,7 @@ fn collect_save_data(
     let timestamp = format!("Save {}", slot);
 
     SaveData {
-        version: 1,
+        version: crate::celestial::sun::BIG_SUNS,
         paint,
         haven_berths: Vec::new(), // filled in by handle_save_request
         slot_info: SaveSlotInfo {
@@ -382,6 +382,38 @@ fn collect_save_data(
         jobs: Some(jobs.clone()),
         galaxy_time,
     }
+}
+
+/// A save from when suns were a third the size: everyone in it is moved out
+/// with the stations they were near (celestial::sun::moved_out), so nobody
+/// loads inside a star. You too, and if you were docked, back at the station.
+fn out_of_the_bigger_suns(save: &mut SaveData) {
+    use crate::celestial::sun::moved_out;
+    let galaxy = crate::celestial::galaxy::generate_galaxy_map(save.galaxy_seed);
+    let system = |id: u32| galaxy.systems.iter().find(|s| s.id == id);
+    if save.uncharted_galaxy_pos.is_none() {
+        if let Some(def) = system(save.current_system_id) {
+            save.position = moved_out(def, save.position);
+            if !save.was_exploring {
+                // Docked: at the nearest station's berth, always. Within 12 km
+                // used to pass for there already, and a ship that loaded 10 km
+                // off sat "docked" beside empty space.
+                let sites = crate::world::home_base::station_sites(def);
+                if let Some(site) = sites.iter().min_by(|a, b| a.pos.distance(save.position).total_cmp(&b.pos.distance(save.position))) {
+                    save.position = crate::world::home_base::berth_position(site.pos, crate::world::home_base::station_radius(site.index), 2_000.0);
+                }
+            }
+        }
+    }
+    for body in &mut save.drifting_dead {
+        if let Some(def) = system(body.system_id) {
+            body.position = moved_out(def, body.position);
+        }
+    }
+    if let Some(world) = &mut save.world {
+        world.move_everyone(|id, at| system(id).map_or(at, |def| moved_out(def, at)));
+    }
+    info!("Save from before the big suns: everyone moved out with their stations");
 }
 
 /// Write save data to disk
@@ -687,8 +719,11 @@ fn rebuild_entities_from_save(
     let (mut galaxy, mut looted, mut sim, textures, time, members, ai_ships, mut faction_stations, mut border_war, mut people, mut work) = world;
     let (mut rebuild_queue, mut towing, mut dash_target, turret_bodies, ai_roots) = flight;
     let player_turrets: Vec<Entity> = turret_bodies.iter().filter(|(_, p)| !ai_roots.contains(p.parent())).map(|(e, _)| e).collect();
-    let Some(save) = pending.save_data.take() else { return };
+    let Some(mut save) = pending.save_data.take() else { return };
     let slot = pending.slot;
+    if save.version < crate::celestial::sun::BIG_SUNS {
+        out_of_the_bigger_suns(&mut save);
+    }
 
     // ---- Despawn existing ship entities ----
     // Hidden now, gone at the end of the frame (despawn_at_frame_end).
@@ -1406,6 +1441,21 @@ mod save_state_tests {
                 saved_flight_state(*state.get(), &pre_pause)
             })
             .unwrap()
+    }
+
+    /// A real save, made docked at Calder when the suns were small: it came
+    /// back docked, with the station out of sight.
+    #[test]
+    fn an_old_docked_save_comes_back_beside_its_station() {
+        let mut save = SaveData { galaxy_seed: 6998072281174218748, current_system_id: 2, position: Vec2::new(-74283.91, -782516.9), was_exploring: false, uncharted_galaxy_pos: None, version: 1, ..Default::default() };
+        out_of_the_bigger_suns(&mut save);
+        let galaxy = crate::celestial::galaxy::generate_galaxy_map(save.galaxy_seed);
+        let def = galaxy.systems.iter().find(|s| s.id == 2).unwrap();
+        let off = crate::world::home_base::station_sites(def)
+            .iter()
+            .map(|s| s.pos.distance(save.position) - crate::world::home_base::station_radius(s.index))
+            .fold(f32::MAX, f32::min);
+        assert!(off < 4_000.0, "{off} off the nearest station");
     }
 
     #[test]

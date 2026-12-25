@@ -467,10 +467,9 @@ fn send_refugees(
             let Some(site) = site else { continue };
             site
         } else {
-            // Clear of the star: 40 km from its centre is inside most of them.
             crate::ai_ship::traffic::clear_point(
                 from,
-                from.local_center + Vec2::from_angle(rand::Rng::gen_range(&mut rng, 0.0..std::f32::consts::TAU)) * 40_000.0,
+                from.local_center + Vec2::from_angle(rand::Rng::gen_range(&mut rng, 0.0..std::f32::consts::TAU)) * crate::celestial::sun::past_the_sun(from, 40_000.0),
                 6_000.0,
             )
         };

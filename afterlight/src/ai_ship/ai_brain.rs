@@ -90,7 +90,7 @@ pub fn ai_brain_system(
     reach: Query<&crate::combat::shields::ShipShield>,
     // What each ship makes of the fight (ai_ship::awareness).
     field: Res<super::awareness::Battlefield>,
-    mind: Res<super::awareness::Mind>,
+    (mind, clouds): (Res<super::awareness::Mind>, Option<Res<crate::celestial::nebula::Clouds>>),
     minds: Query<&super::awareness::Awareness>,
     blocks: super::Blocks,
 ) {
@@ -206,6 +206,11 @@ pub fn ai_brain_system(
         // Guns ride the hull, so a big hull reaches further than its centre.
         let engage_range = engage_range + reach.get(entity).map_or(0.0, |s| s.radius * 0.8);
 
+        // Dust between them (celestial::nebula): it can't make you out, and
+        // goes about its business as if you weren't there.
+        let sees = |p: Vec2| clouds.as_ref().is_none_or(|c| c.sees(pos, p));
+        let player_snapshot = player_snapshot.filter(|&(_, p, _)| sees(p));
+
         // A faction station doesn't patrol, flee or ram: it fires on whatever
         // its faction is at war with, and on you if its faction counts you
         // Hostile or you've fired on it (player_snapshot is already gated).
@@ -292,7 +297,7 @@ pub fn ai_brain_system(
         let best_target: Option<(Entity, Vec2)> = player_snapshot.iter()
             .map(|&(e, p, v)| (e, p, v))
             .chain(ai_snapshot.iter().filter(|(e, _, _)| *e != entity && at_war(*e)).map(|&(e, p, v)| (e, p, v)))
-            .filter(|(_, p, _)| pos.distance(*p) < engage_range)
+            .filter(|(_, p, _)| pos.distance(*p) < engage_range && sees(*p))
             .map(|(e, p, v)| {
                 let score = field.hulls.get(&e).map_or(v / pos.distance(p).max(200.0), |hull| worth(e, hull, v));
                 (e, p, score)

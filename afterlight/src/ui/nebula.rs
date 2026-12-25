@@ -484,7 +484,10 @@ pub fn update_sky(
         .loaded_system
         .and_then(|id| galaxy.systems.iter().find(|s| s.id == id))
         .map_or(Vec2::ZERO, |s| s.galaxy_pos);
-    sprite.rect = Some(sky_window(neb.cloud, here, cam.translation.truncate(), view.y / view.x.max(1.0)));
+    // And it is never quite still: a slow wander, a few pixels each way.
+    let now = time.elapsed_secs();
+    let wander = Vec2::new((now * 0.021).sin(), (now * 0.017).cos()) * 45_000.0;
+    sprite.rect = Some(sky_window(neb.cloud, here, cam.translation.truncate() + wander, view.y / view.x.max(1.0)));
 
     neb.shown_for += time.delta_secs();
     let fade = (neb.shown_for / 2.0).clamp(0.0, 1.0);

@@ -668,11 +668,41 @@ pub fn apply_audio_settings(settings: Res<GameSettings>, mut global: ResMut<Glob
     global.volume = Volume::Linear(effective);
 }
 
+/// Keep the FULLSCREEN setting true to the window. macOS has a full screen of
+/// its own (the green button), which Bevy's `Window` never hears about: the
+/// setting said windowed, and the next change to any of them, mute included,
+/// put the window's picture back to its windowed size in a corner of a black
+/// screen.
+pub fn notice_full_screen(
+    settings: ResMut<GameSettings>,
+    window: Query<Entity, With<PrimaryWindow>>,
+    was: Local<Option<bool>>,
+    // winit's windows can only be asked on the main thread.
+    _main: bevy::ecs::system::NonSendMarker,
+) {
+    let full = window.single().ok().and_then(|e| {
+        bevy::winit::WINIT_WINDOWS.with_borrow(|all| all.get_window(e).map(|w| w.fullscreen().is_some()))
+    });
+    follow_the_window(full, settings, was);
+}
+
+/// Takes the window's word for it when it goes in or out of full screen. Only
+/// then: on the frame the setting is clicked the window hasn't followed yet.
+fn follow_the_window(full: Option<bool>, mut settings: ResMut<GameSettings>, mut was: Local<Option<bool>>) {
+    let Some(full) = full else { return };
+    let before = was.replace(full);
+    if before.is_some_and(|b| b != full) && settings.fullscreen != full {
+        settings.fullscreen = full;
+    }
+}
+
 /// Push fullscreen / vsync / resolution / ui-scale onto the window. Guards each
 /// write against its current value so an unrelated settings change (e.g. a
 /// volume nudge) never needlessly reconfigures the render surface.
 pub fn apply_display_settings(
     settings: Res<GameSettings>,
+    // The full screen and resolution settings last put on the window.
+    mut sized: Local<Option<(bool, usize)>>,
     mut window: Query<&mut Window, With<PrimaryWindow>>,
     mut ui_scale: ResMut<UiScale>,
 ) {
@@ -707,8 +737,11 @@ pub fn apply_display_settings(
     }
 
     // Resolution only makes sense windowed; borderless fullscreen tracks the
-    // monitor. Applied when windowed (including right after leaving fullscreen).
-    if !settings.fullscreen {
+    // monitor. Applied when windowed (including right after leaving fullscreen),
+    // and only when one of the two was changed: a window dragged to a size of
+    // its own keeps it when the volume moves.
+    let size = (settings.fullscreen, settings.resolution_index);
+    if sized.replace(size) != Some(size) && !settings.fullscreen {
         let (w, h) = settings.resolution();
         let (w, h) = (w as f32, h as f32);
         if (win.resolution.width() - w).abs() > 0.5 || (win.resolution.height() - h).abs() > 0.5 {
@@ -1236,4 +1269,87 @@ fn divider_thin(parent: &mut ChildSpawnerCommands) {
         },
         BackgroundColor(ThemeColors::BORDER_SUBTLE),
     ));
+}
+
+#[cfg(test)]
+mod full_screen_tests {
+    use super::*;
+
+    /// What the operating system says of the window.
+    #[derive(Resource)]
+    struct Full(Option<bool>);
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.init_resource::<GameSettings>().init_resource::<UiScale>().insert_resource(Full(Some(false)));
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        app.add_systems(
+            Update,
+            (
+                |full: Res<Full>, settings: ResMut<GameSettings>, was: Local<Option<bool>>| follow_the_window(full.0, settings, was),
+                apply_display_settings,
+            )
+                .chain(),
+        );
+        app.update();
+        app
+    }
+
+    fn window(app: &mut App) -> Mut<'_, Window> {
+        app.world_mut().query::<&mut Window>().single_mut(app.world_mut()).unwrap()
+    }
+
+    fn size(app: &mut App) -> Vec2 {
+        window(app).size()
+    }
+
+    /// Full screen by the green button, then mute: the picture stays the size
+    /// of the screen, and the setting knows it is full.
+    #[test]
+    fn muting_in_full_screen_leaves_the_picture_alone() {
+        let mut app = app();
+        assert_eq!(size(&mut app), Vec2::new(1280.0, 720.0));
+        app.world_mut().resource_mut::<Full>().0 = Some(true);
+        window(&mut app).resolution.set(1470.0, 956.0);
+        app.update();
+        assert!(app.world().resource::<GameSettings>().fullscreen);
+        app.world_mut().resource_mut::<GameSettings>().muted = true;
+        app.update();
+        assert_eq!(size(&mut app), Vec2::new(1470.0, 956.0));
+        assert_ne!(window(&mut app).mode, WindowMode::Windowed);
+        // And out again the same way: windowed, at the size picked.
+        app.world_mut().resource_mut::<Full>().0 = Some(false);
+        app.update();
+        assert!(!app.world().resource::<GameSettings>().fullscreen);
+        assert_eq!(window(&mut app).mode, WindowMode::Windowed);
+        assert_eq!(size(&mut app), Vec2::new(1280.0, 720.0));
+    }
+
+    /// The setting clicked: the window follows a frame or more later, and
+    /// isn't taken to disagree meanwhile.
+    #[test]
+    fn the_setting_still_works() {
+        let mut app = app();
+        app.world_mut().resource_mut::<GameSettings>().fullscreen = true;
+        app.update();
+        app.update();
+        assert!(app.world().resource::<GameSettings>().fullscreen);
+        app.world_mut().resource_mut::<Full>().0 = Some(true);
+        app.update();
+        assert!(app.world().resource::<GameSettings>().fullscreen);
+    }
+
+    /// A window dragged to size keeps it through a volume change, and still
+    /// takes a new resolution.
+    #[test]
+    fn a_window_sized_by_hand_keeps_its_size() {
+        let mut app = app();
+        window(&mut app).resolution.set(1111.0, 700.0);
+        app.world_mut().resource_mut::<GameSettings>().muted = true;
+        app.update();
+        assert_eq!(size(&mut app), Vec2::new(1111.0, 700.0));
+        app.world_mut().resource_mut::<GameSettings>().resolution_index = 1;
+        app.update();
+        assert_eq!(size(&mut app), Vec2::new(1600.0, 900.0));
+    }
 }

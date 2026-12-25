@@ -319,6 +319,7 @@ pub fn update_mission_board_display(
     rep: Res<FactionReputation>,
     currency: Res<Currency>,
     selection: Option<Res<MissionBoardSelection>>,
+    sim: Res<WorldSimulation>,
     mut content_query: Query<(Entity, Option<&Children>), With<MissionBoardContent>>,
     mut commands: Commands,
 ) {
@@ -342,6 +343,17 @@ pub fn update_mission_board_display(
             commands.entity(child).despawn();
         }
     }
+
+    // Which system a bounty's ship is in, beside its name: ten marks in the
+    // enemy's home and one next door all read "Hunting", and the board was the
+    // place to tell them apart before taking one.
+    let titled = |c: &super::Contract| match &c.objective {
+        ContractObjective::DestroyShip { target_id, destroyed: false, .. } => match sim.ships.iter().find(|s| s.bounty_id == Some(*target_id)) {
+            Some(ship) => format!("{}, {}", c.title, crate::celestial::galaxy::system_name(ship.system_id)),
+            None => c.title.clone(),
+        },
+        _ => c.title.clone(),
+    };
 
     use crate::ui::theme::{Sheet, ThemeColors, ThemeFonts};
     // One ruled row: stars, the job, what it pays; the picked one in gold.
@@ -416,7 +428,7 @@ pub fn update_mission_board_display(
                     global_index,
                     global_index == sel_idx,
                     contract.star_display(),
-                    contract.title.clone(),
+                    titled(contract),
                     format!("{}{}", contract.reward, deposit_text),
                     ThemeColors::ACCENT_YELLOW,
                 );
@@ -438,7 +450,7 @@ pub fn update_mission_board_display(
                     global_index,
                     global_index == sel_idx,
                     contract.star_display(),
-                    format!("{}  ({})", contract.title, contract.reward),
+                    format!("{}  ({})", titled(contract), contract.reward),
                     status_text,
                     status_color,
                 );
@@ -534,6 +546,9 @@ fn bounty_whereabouts(
     }
 }
 
+/// Contracts listed on the tracker at once.
+const TRACKED_AT_ONCE: usize = 8;
+
 pub fn update_contract_hud(
     state: Res<ContractState>,
     visible: Res<ContractHudVisible>,
@@ -565,7 +580,16 @@ pub fn update_contract_hud(
 
     let ship_pos = player.single().map(|t| t.translation.truncate()).unwrap_or(Vec2::ZERO);
     let mut lines = Vec::new();
-    for contract in &state.active_contracts {
+    // What pays now first, then what is here, then the rest; and only as many
+    // as fit over the gun panel. Two dozen of them ran down behind it.
+    let here_now = |c: &super::Contract| match &c.objective {
+        ContractObjective::DestroyShip { target_id, destroyed: false, .. } => streaming.loaded_system.is_some_and(|h| sim.bounty_position_in(*target_id, h).is_some()),
+        _ => false,
+    };
+    let mut in_order: Vec<&super::Contract> = state.active_contracts.iter().collect();
+    in_order.sort_by_key(|c| (c.status != ContractStatus::Completed, !here_now(c)));
+    let unlisted = in_order.len().saturating_sub(TRACKED_AT_ONCE);
+    for contract in in_order.into_iter().take(TRACKED_AT_ONCE) {
         let mut status = match contract.status {
             ContractStatus::Completed => "DONE".to_string(),
             _ => contract.progress_text(),
@@ -587,6 +611,9 @@ pub fn update_contract_hud(
             contract.title,
             status,
         ));
+    }
+    if unlisted > 0 {
+        lines.push(format!("  + {unlisted} more on the job board (J)"));
     }
     // Work taken from contacts at the starports. In a system where one of
     // them is, only those: the rest are a line saying how many are elsewhere.

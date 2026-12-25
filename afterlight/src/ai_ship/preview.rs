@@ -9,7 +9,12 @@
 //! appear where it was. A big fleet can be seen coming from 35 km for the
 //! price of a sprite a ship.
 //!
-//! The pictures are in the ship's own colours -- each cell the average of
+//! Those flat silhouettes read as shadows drifting past a station, so now
+//! each is only a stand-in for the second or two it takes to paint the real
+//! thing: the same roofed, painted, lit picture of the design that the
+//! stations moor in their berths (world::raft_art).
+//!
+//! The silhouettes are in the ship's own colours -- each cell the average of
 //! the hull texture it's drawn with, times its material's tint, the way
 //! spawn_ai_hull draws the real block -- so a ship doesn't change colour
 //! when it materialises. They fade out with distance, and are opaque by the
@@ -21,6 +26,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use std::collections::HashMap;
 
 use super::components::*;
+use crate::world::raft_art::{BakeKey, RaftBakes};
 use crate::components::Ship;
 
 /// How far out ships are drawn.
@@ -28,7 +34,7 @@ pub const PREVIEW_RANGE: f32 = 105_000.0;
 /// How bright a preview is right at the edge of materialising, and at the
 /// edge of the preview range.
 const NEAR_ALPHA: f32 = 1.0;
-const FAR_ALPHA: f32 = 0.4;
+const FAR_ALPHA: f32 = 0.7;
 /// World units per grid cell (the spawner's).
 const CELL: f32 = 66.0;
 
@@ -36,6 +42,25 @@ const CELL: f32 = 66.0;
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Preview {
     pub ship_id: u32,
+    /// Its design's painted picture, if the stations' library has it.
+    pub key: Option<BakeKey>,
+    /// Showing that picture now, not the silhouette.
+    pub painted: bool,
+}
+
+/// The lights on a preview's painted picture, as a layer over it.
+#[derive(Component)]
+pub struct PreviewLights;
+
+/// The station library's picture of a class, in its own faction's paint.
+fn painted_key(faction: AiShipType, class: Option<&'static str>) -> Option<BakeKey> {
+    let key = format!("{}/{}", super::design_slug(faction), class?);
+    crate::world::raft::ship(&key).map(|(k, _)| (k, 0, 1))
+}
+
+/// From a ship's root to the middle of its painted picture.
+fn painted_centre(key: BakeKey) -> Option<Vec2> {
+    Some(crate::world::raft::ship(key.0)?.1.centre() * CELL - Vec2::new(0.0, CELL * 0.5))
 }
 
 /// One texture per design, made once.
@@ -144,7 +169,9 @@ pub fn sync_previews(
     sim: Res<WorldSimulation>,
     streaming: Res<crate::celestial::resources::SystemStreamingManager>,
     player: Query<&Transform, (With<Ship>, Without<Preview>)>,
-    mut previews: Query<(Entity, &Preview, &mut Transform, &mut Sprite)>,
+    mut previews: Query<(Entity, &mut Preview, &mut Transform, &mut Sprite, Option<&Children>), Without<PreviewLights>>,
+    mut lights: Query<&mut Sprite, With<PreviewLights>>,
+    mut bakes: Option<ResMut<RaftBakes>>,
     mut cache: ResMut<PreviewImages>,
     mut images: ResMut<Assets<Image>>,
 ) {
@@ -176,7 +203,7 @@ pub fn sync_previews(
     };
 
     let mut have: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    for (e, preview, mut tf, mut sprite) in previews.iter_mut() {
+    for (e, mut preview, mut tf, mut sprite, layers) in previews.iter_mut() {
         let Some(ship) = wanted.get(&preview.ship_id) else {
             commands.entity(e).try_despawn();
             continue;
@@ -185,7 +212,18 @@ pub fn sync_previews(
         // The simulation moves in two-second steps: drift with the ship's
         // velocity between them, and ease onto its record when it lands.
         let angle = heading(ship);
-        let Some((_, _, centre)) = picture(&mut cache, &mut images, ship.faction, ship.class) else { continue };
+        // Painted by now? Then that, in place of the silhouette.
+        if let Some((body, glow, size)) = preview.key.filter(|_| !preview.painted).and_then(|k| bakes.as_ref()?.done_get(&k).cloned()) {
+            sprite.image = body;
+            sprite.custom_size = Some(size);
+            preview.painted = true;
+            let over = commands
+                .spawn((Sprite { image: glow, custom_size: Some(size), color: sprite.color, ..default() }, Transform::from_xyz(0.0, 0.0, 0.002), PreviewLights))
+                .id();
+            commands.entity(e).try_insert(()).add_child(over);
+        }
+        let painted = preview.key.filter(|_| preview.painted).and_then(painted_centre);
+        let Some(centre) = painted.or_else(|| picture(&mut cache, &mut images, ship.faction, ship.class).map(|p| p.2)) else { continue };
         let target = ship.position + Vec2::from_angle(angle).rotate(centre);
         let mut at = tf.translation.truncate() + ship.velocity * dt;
         at = at.lerp(target, (dt * 1.5).min(1.0));
@@ -194,12 +232,21 @@ pub fn sync_previews(
         tf.rotation = tf.rotation.slerp(Quat::from_rotation_z(angle), (dt * 2.0).min(1.0));
         let alpha = preview_alpha(ship.position.distance(player_pos));
         sprite.color = sprite.color.with_alpha(alpha);
+        for layer in layers.into_iter().flatten() {
+            if let Ok(mut glow) = lights.get_mut(*layer) {
+                glow.color = glow.color.with_alpha(alpha);
+            }
+        }
     }
     for (id, ship) in wanted {
         if have.contains(&id) {
             continue;
         }
         let Some((image, size, centre)) = picture(&mut cache, &mut images, ship.faction, ship.class) else { continue };
+        let key = painted_key(ship.faction, ship.class);
+        if let (Some(key), Some(bakes)) = (key, bakes.as_mut()) {
+            bakes.ask([key]);
+        }
         let angle = heading(ship);
         let at = ship.position + Vec2::from_angle(angle).rotate(centre);
         commands.spawn((
@@ -214,7 +261,7 @@ pub fn sync_previews(
                 rotation: Quat::from_rotation_z(angle),
                 ..default()
             },
-            Preview { ship_id: id },
+            Preview { ship_id: id, key, painted: false },
         ));
     }
 }
@@ -237,6 +284,21 @@ mod tests {
         let mut covered: std::collections::HashSet<IVec2> = design.hull_cells.iter().map(|c| c.grid_pos).collect();
         covered.extend(design.modules.iter().map(|m| m.grid_pos));
         assert_eq!(opaque, covered.len(), "one opaque pixel per covered cell");
+    }
+
+    /// Nearly every ship that flies has a painted picture to be seen by from
+    /// afar: traders and warships alike, in their own faction's paint.
+    #[test]
+    fn far_ships_have_painted_pictures() {
+        for faction in [AiShipType::MerchantPrinces, AiShipType::FreeHaulersCompact, AiShipType::TerranHegemony, AiShipType::GildedThrone] {
+            let classes = crate::ai_ship::roster::roster(faction);
+            let painted = classes.iter().filter(|c| painted_key(faction, Some(c.key)).is_some()).count();
+            assert_eq!(painted, classes.len(), "{faction:?}");
+            for key in classes.iter().filter_map(|c| painted_key(faction, Some(c.key))) {
+                assert!(painted_centre(key).is_some());
+                assert_ne!(crate::world::raft_art::painted_as(key).2, 0, "{key:?} in the station's gunmetal");
+            }
+        }
     }
 
     #[test]

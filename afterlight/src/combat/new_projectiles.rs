@@ -522,13 +522,14 @@ pub fn fire_weapons_system(
         // A right-click lock names a specific BLOCK — that's the aim point,
         // capped to range like any other. Falls through to the ship-level
         // selection and then the cursor when nothing is locked.
+        let reach = round_reach(weapon.range);
         let (target_pos, target_vel) = if pd_engaged {
             // The turret's aim is already where the round meets the missile.
             (turret_bodies.get(parent.parent()).ok().and_then(|(_, t, _)| t.aim).unwrap_or(weapon_pos), Vec2::ZERO)
         } else if let Some(point) = aiming.aim_lock.aim_point() {
             let to_point = point - weapon_pos;
-            let aim = if to_point.length() > weapon.range {
-                weapon_pos + to_point.normalize_or_zero() * weapon.range
+            let aim = if to_point.length() > reach {
+                weapon_pos + to_point.normalize_or_zero() * reach
             } else {
                 point
             };
@@ -544,8 +545,8 @@ pub fn fire_weapons_system(
             // single tile while the rest of the hull goes untouched.
             if !auto.in_reach { continue; }
             let to_point = auto.point - weapon_pos;
-            let aim = if to_point.length() > weapon.range {
-                weapon_pos + to_point.normalize_or_zero() * weapon.range
+            let aim = if to_point.length() > reach {
+                weapon_pos + to_point.normalize_or_zero() * reach
             } else {
                 auto.point
             };
@@ -557,8 +558,8 @@ pub fn fire_weapons_system(
             let Ok(target_transform) = target_transform_query.get(target_entity) else { continue };
             let mut target_pos = target_transform.translation.truncate();
             let to_target = target_pos - weapon_pos;
-            if to_target.length() > weapon.range {
-                target_pos = weapon_pos + to_target.normalize_or_zero() * weapon.range;
+            if to_target.length() > reach {
+                target_pos = weapon_pos + to_target.normalize_or_zero() * reach;
             }
             let vel = target_velocity_query.get(target_entity)
                 .map(|v| v.0)
@@ -567,8 +568,8 @@ pub fn fire_weapons_system(
         } else if let Some(cursor) = cursor_world {
             // Cap the aim point to weapon range along the cursor direction
             let to_cursor = cursor - weapon_pos;
-            let aim = if to_cursor.length() > weapon.range {
-                weapon_pos + to_cursor.normalize_or_zero() * weapon.range
+            let aim = if to_cursor.length() > reach {
+                weapon_pos + to_cursor.normalize_or_zero() * reach
             } else {
                 cursor
             };
@@ -582,7 +583,7 @@ pub fn fire_weapons_system(
         let target_pos = match turret_bodies.get(parent.parent()).ok().and_then(|(_, t, _)| t.aim) {
             Some(aim) => {
                 let to = aim - weapon_pos;
-                if to.length() > weapon.range { weapon_pos + to.normalize_or_zero() * weapon.range } else { aim }
+                if to.length() > reach { weapon_pos + to.normalize_or_zero() * reach } else { aim }
             }
             None => target_pos,
         };
@@ -759,7 +760,7 @@ pub fn fire_weapons_system(
 
             let angle = vel.y.atan2(vel.x);
             // Point defence stops where its engagement does, not on across the fight.
-            let lifetime = if pd_engaged { crate::combat::missile_defence::pd_lifetime(proj_speed).min(4.0) } else { 4.0 };
+            let lifetime = if pd_engaged { crate::combat::missile_defence::pd_lifetime(proj_speed).min(4.0) } else { round_life(reach, proj_speed) };
 
             commands.spawn((
                 (Sprite {
@@ -973,6 +974,26 @@ fn enemy_round_colour(signature: Option<crate::combat::ammo_types::KineticAmmoTy
     }
 }
 
+/// How far your rounds fly before they're gone: half as far again as the gun
+/// is good for, and never less than the farthest a ship is solid
+/// (ai_ship::simulation's despawn distance). They used to live four seconds
+/// whatever the gun, and went out in mid-space short of ships in plain sight.
+/// Past its range a gun only gets less accurate (calculate_lead).
+const SEEN_REACH: f32 = 62_000.0;
+pub fn round_reach(range: f32) -> f32 {
+    (range * 1.5).max(SEEN_REACH)
+}
+
+/// Seconds a round of yours lives, at `speed`. Never under the old four, and
+/// a slow one isn't left drifting about for a minute.
+pub fn round_life(reach: f32, speed: f32) -> f32 {
+    (reach / speed.max(1.0)).clamp(4.0, 16.0)
+}
+
+/// How far an enemy's round carries, in its gun's range. Its point defence
+/// (short of PD_RANGE) still stops where that does.
+const AI_ROUND_CARRY: f32 = 1.5;
+
 /// An AI gun's round: the same `Projectile` the player's guns fire, resolved
 /// by the same check_projectile_hits -- so an enemy shell meets your plating
 /// the way yours meets theirs (angle, ricochet, spall, the ammo's own effect),
@@ -1001,7 +1022,8 @@ pub fn spawn_ai_round(
 ) -> Entity {
     let direction = (aim_point - muzzle).normalize_or_zero();
     let speed = if built.is_some() { speed } else { speed * ammo_type.speed_mult() };
-    let lifetime = (range / speed.max(1.0)).max(0.1);
+    // Past where it was aimed, like yours: a miss flies on by.
+    let lifetime = (range * if range > crate::combat::missile_defence::PD_RANGE { AI_ROUND_CARRY } else { 1.0 } / speed.max(1.0)).max(0.1);
     let signature = if built.is_none() && loaded.is_none() { signature_round(module_type) } else { None };
     let loaded = built.map(|g| g.parts.shell.analogue()).or(loaded).or(signature);
     let (damage_type, damage_mult, penetration) = round_profile(loaded, module_type);

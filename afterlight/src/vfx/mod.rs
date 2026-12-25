@@ -1,3 +1,5 @@
+pub mod space_materials;
+pub mod space_life;
 pub mod celestial_visuals;
 pub mod particles;
 pub mod screen_effects;
@@ -62,10 +64,7 @@ impl Plugin for VfxPlugin {
             .add_systems(
                 Update,
                 (
-                    celestial_visuals::animate_star_glow,
-                    celestial_visuals::animate_star_flare_buildup,
                     celestial_visuals::animate_black_hole_disk,
-                    celestial_visuals::animate_planet_atmosphere,
                     particles::spawn_breach_particles,
                     particles::update_particles,
                     particles::update_blasts,
@@ -108,6 +107,8 @@ impl Plugin for VfxPlugin {
             .add_plugins(bevy::sprite_render::Material2dPlugin::<module_glow::GlowMaterial>::default())
             .add_plugins(bevy::sprite_render::Material2dPlugin::<module_glow::HaloMaterial>::default())
             .add_systems(Update, (module_glow::add_module_glow, module_glow::put_out_module_glow))
+            // Suns, planets' weather, rings and nebulas; small signs of life.
+            .add_plugins((space_materials::SpaceMaterialsPlugin, space_life::SpaceLifePlugin))
             // Path lights at the walkways' turns and junctions.
             .add_systems(Update, path_lights::lay_path_lights)
             // Corridors, open deck and rooms told apart.

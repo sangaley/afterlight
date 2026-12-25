@@ -57,6 +57,8 @@ pub fn process_ship_damage(
             DamageSource::Collision => "collision",
             DamageSource::Explosion => "explosion",
             DamageSource::Fire => "fire",
+            DamageSource::Sun => "a solar eruption",
+            DamageSource::Lightning => "lightning in an ion storm",
             DamageSource::Gunfire => "enemy fire",
             DamageSource::Radiation => unreachable!(),
         };

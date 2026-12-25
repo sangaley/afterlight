@@ -359,7 +359,7 @@ fn freeze_the_fleets(
     }
 
     let site = crate::world::home_base::station_sites(def).into_iter().next();
-    let (station, keep_out) = site.map_or((def.local_center + Vec2::new(60_000.0, 0.0), 2_000.0), |s| (s.pos, s.radius()));
+    let (station, keep_out) = site.map_or((def.local_center + Vec2::new(crate::celestial::sun::past_the_sun(def, 60_000.0), 0.0), 2_000.0), |s| (s.pos, s.radius()));
     let (hulks, rounds) = plan_scene(def.seed, station, keep_out, combatants(&galaxy, id));
     info!("DARK: {} stopped ships and {} rounds left in {}", hulks.len(), rounds.len(), def.name);
     for h in hulks {

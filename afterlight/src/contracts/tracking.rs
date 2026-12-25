@@ -598,6 +598,16 @@ mod bounty_restore_tests {
         rand::rngs::StdRng::seed_from_u64(7)
     }
 
+    /// A mark two jumps off has a position in its own system, not in this
+    /// one: nothing here points at it.
+    #[test]
+    fn a_mark_in_another_system_is_not_here() {
+        let mut sim = fresh_sim(&[(HERE + 2, AiShipType::RecursiveKingdom), (HERE, AiShipType::RecursiveKingdom)]);
+        sim.ships[0].bounty_id = Some(3);
+        assert_eq!(sim.bounty_position_in(3, HERE), None);
+        assert!(sim.bounty_position_in(3, HERE + 2).is_some());
+    }
+
     /// The report: a bounty accepted before saving could never be completed
     /// after loading it from the menu, because its target went with the
     /// simulation. Now a ship of its faction carries it, and killing that

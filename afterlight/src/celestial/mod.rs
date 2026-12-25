@@ -4,6 +4,8 @@ pub mod events;
 pub mod gravity;
 pub mod orbits;
 pub mod stars;
+pub mod sun;
+pub mod nebula;
 pub mod black_holes;
 pub mod spawning;
 pub mod warp;
@@ -75,12 +77,15 @@ impl Plugin for CelestialPlugin {
                 gravity::apply_gravity_to_ship,
             ).in_set(CelestialSet::Forces))
             // Star logic
-            // stars::star_flare_buildup / apply_flare_radiation removed —
-            // radiation mechanic disabled per request. (Their damage events
-            // were already routed to a dead end: process_ship_damage skips
-            // any DamageSource::Radiation event, having been written for the
-            // old check_radiation_damage's direct-application model — so
-            // this only ever cost a misleading "radiation spike" warning.)
+            // Heat close in, and eruptions (celestial::sun). They replace the
+            // old flare radiation, which was one frame of damage nobody felt.
+            .init_resource::<sun::SolarWeather>()
+            // Clouds you can fly into, and what they do (celestial::nebula).
+            .init_resource::<nebula::Clouds>()
+            // Followed in every state, so they are there when the loading screen lifts.
+            .add_systems(Update, nebula::follow_system)
+            .add_systems(Update, nebula::cloud_effects.in_set(CelestialSet::StarLogic))
+            .add_systems(Update, (sun::run_eruptions, sun::sun_hurts).chain().in_set(CelestialSet::StarLogic))
             .add_systems(Update, (
                 stars::star_death_check,
                 stars::apply_supernova_damage,

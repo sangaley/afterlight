@@ -158,13 +158,29 @@ pub fn library() -> &'static HashMap<&'static str, Design> {
                 }
             }
         }
-        keys.into_iter()
-            .filter_map(|k| load_design(k).map(|d| (k, d)))
-            // Stations, platforms and bosses are not moored ships.
-            .filter(|(_, d)| d.span().max_element() <= 120 && d.cells.len() > 80)
-            .filter(|(k, _)| !k.ends_with("gun_platform"))
-            .collect()
+        keys.into_iter().filter_map(|k| load_design(k).map(|d| (k, d))).filter(|(k, d)| moors(k, d)).collect()
     })
+}
+
+/// Stations, platforms and bosses are not moored ships.
+fn moors(key: &str, d: &Design) -> bool {
+    d.span().max_element() <= 120 && d.cells.len() > 80 && !key.ends_with("gun_platform")
+}
+
+/// A ship that never moors, too big or too small to: read when one is first
+/// seen from afar (ai_ship::preview), which wants its picture too.
+fn unmoored(key: &str) -> Option<(&'static str, &'static Design)> {
+    static REST: OnceLock<std::sync::Mutex<HashMap<String, Option<(&'static str, &'static Design)>>>> = OnceLock::new();
+    let mut rest = REST.get_or_init(Default::default).lock().ok()?;
+    *rest.entry(key.to_string()).or_insert_with(|| {
+        let d = key.contains('/').then(|| load_design(key)).flatten()?;
+        Some((&*Box::leak(key.to_string().into_boxed_str()), &*Box::leak(Box::new(d))))
+    })
+}
+
+/// Any ship's design, whether or not it can moor, with its key for good.
+pub fn ship(key: &str) -> Option<(&'static str, &'static Design)> {
+    library().get_key_value(key).map(|(k, d)| (*k, d)).or_else(|| unmoored(key))
 }
 
 /// The ships that moor at a station of `owner`: Haven's mix for nobody's,
@@ -184,7 +200,7 @@ pub fn pool_for(owner: Option<crate::ai_ship::components::AiShipType>) -> Vec<&'
 
 /// A design by key: a ship's, or a built part's (world::sections).
 pub fn design(key: &str) -> Option<&'static Design> {
-    library().get(key).or_else(|| super::sections::get(key))
+    library().get(key).or_else(|| super::sections::get(key)).or_else(|| unmoored(key).map(|(_, d)| d))
 }
 
 /// A cell offset turned `quarter` quarter-turns anticlockwise.

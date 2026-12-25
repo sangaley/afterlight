@@ -66,7 +66,18 @@ pub const SYSTEM_COUNT: usize = 30;
 ///
 /// This is the one hand-placed system in the galaxy, which is appropriate --
 /// it is home, and the tutorial runs here.
-pub const HAVEN_LOCAL_CENTER: Vec2 = Vec2::new(31_000.0, -68_400.0);
+///
+/// All of that was for a 40 km star. Since they grew (celestial::sun) Haven's
+/// is 120 km, burns out to 162 and erupts out to 180, and the first planet
+/// can't come nearer its middle than 320. The station sits 240 km out, with
+/// its 50 km of docks between the two; its sun moved off and the station
+/// stayed, so a ship saved beside it is still beside it.
+pub const HAVEN_LOCAL_CENTER: Vec2 = Vec2::new(99_200.0, -218_900.0);
+
+/// Where Haven's star was when the galaxy's deal was settled. The other
+/// systems' places are dealt clear of this point; dealing round the new one
+/// would change every galaxy there has been, saves' included.
+const HAVEN_DEALT_AT: Vec2 = Vec2::new(31_000.0, -68_400.0);
 
 /// Haven's seed, fixed like its centre, so the home system is the same in
 /// every galaxy -- and its stations, which need its planets, can be placed
@@ -259,7 +270,7 @@ pub fn generate_galaxy_map(galaxy_seed: u64) -> GalaxyMap {
     // before the player ever actually travels there. Rejection-sample with
     // a wide separation margin (well beyond RENDER_DISTANCE/DESPAWN_DISTANCE,
     // ai_ship/simulation.rs) to rule that out.
-    let mut local_centers: Vec<Vec2> = vec![HAVEN_LOCAL_CENTER];
+    let mut local_centers: Vec<Vec2> = vec![HAVEN_DEALT_AT];
     const LOCAL_MIN_SEPARATION: f32 = 200_000.0;
     const LOCAL_RANGE: f32 = 1_500_000.0;
 
@@ -347,24 +358,24 @@ pub fn passive_proximity_discovery_system(
     }
 }
 
-/// Distance a system's faction population cluster sits away from the star
-/// itself. Stars run 40k-150k radius (StarSizeClass::radius) but several
+/// How far past its star's reach (celestial::sun) a system's faction
+/// population cluster sits. Stars run 120k-400k radius (StarSizeClass::radius) but several
 /// faction territories are smaller than that (Recursive Kingdom's is only 15k) — if
 /// the cluster were centered ON the star like the star's own position, the
 /// player (and the ships) would routinely be inside or right on top of the
 /// star. Offsetting the cluster clear of any star size decouples the two
 /// entirely.
-pub const FACTION_CLUSTER_OFFSET: f32 = 220_000.0;
+const FACTION_CLUSTER_PAST: f32 = 160_000.0;
 
 /// Where a system's faction population is actually centered — offset from
 /// the star (system.local_center) so it never overlaps it (see
-/// FACTION_CLUSTER_OFFSET doc comment). Deterministic per system (derived
+/// FACTION_CLUSTER_PAST doc comment). Deterministic per system (derived
 /// from its id, not randomized per call) so it's stable every time the
 /// system is loaded, and spreads the offset DIRECTION across systems so
 /// they don't all put their cluster in the exact same relative spot.
 pub fn faction_cluster_center(system: &StarSystemDef) -> Vec2 {
     let angle = (system.id as f32 * 2.399963).rem_euclid(std::f32::consts::TAU);
-    system.local_center + Vec2::new(angle.cos(), angle.sin()) * FACTION_CLUSTER_OFFSET
+    system.local_center + Vec2::new(angle.cos(), angle.sin()) * super::sun::past_the_sun(system, FACTION_CLUSTER_PAST)
 }
 
 /// Nearest `count` other systems to a raw galaxy-space position — the
@@ -497,7 +508,7 @@ fn station_field_bearing(star: Vec2, station: Vec2) -> f32 {
 }
 
 /// Whether a field centred at `offset` from the star keeps every rock out
-/// of the star and clear of every planet's path.
+/// of the star (`star_radius`: as far as its eruptions reach) and clear of every planet's path.
 fn field_fits(star_radius: f32, planets: &[super::orbits::PlanetPath], offset: Vec2) -> bool {
     offset.length() - FIELD_REACH >= star_radius
         && planets.iter().all(|p| p.clears(offset, FIELD_REACH + FIELD_PLANET_MARGIN))
@@ -604,7 +615,7 @@ pub fn spawn_system_contents(
     super::spawning::spawn_asteroid_field(
         commands, asset_server,
         def.local_center + asteroid_field_offset(
-            system_info.star_radius, &system_info.planet_paths, field_angle,
+            super::sun::wave_edge(system_info.star_radius), &system_info.planet_paths, field_angle,
         ),
         FIELD_ROCKS, FIELD_SPREAD,
         Some((station, STATION_KEEP_CLEAR)),
@@ -998,9 +1009,10 @@ mod haven_spawn_tests {
     /// The closest a planet's inner edge can come to the star, whatever its
     /// size. The orbit walk clears the previous body, this body's own radius
     /// and a gap, so on the first planet the radius cancels and the floor is
-    /// exactly `star_radius + ORBIT_GAP_MIN`.
+    /// `star_radius + room_round + ORBIT_GAP_MIN`, less how far its path may
+    /// swing off its circle.
     fn nearest_possible_planet_edge(star_radius: f32) -> f32 {
-        star_radius + crate::celestial::spawning::ORBIT_GAP_MIN
+        star_radius + crate::celestial::sun::room_round(star_radius) + crate::celestial::spawning::ORBIT_GAP_MIN - crate::celestial::spawning::MAX_SWING
     }
 
     /// The ship must not spawn inside its own sun. Stars are solid and
@@ -1010,8 +1022,8 @@ mod haven_spawn_tests {
         let radius = havens_star_radius();
         let distance = spawn_to_star();
         assert!(
-            distance > radius * 1.2,
-            "spawn is {distance} from a star of radius {radius} -- inside it, or too close to it"
+            distance - crate::world::home_base::HAVEN_EXTENT > crate::celestial::sun::wave_edge(radius),
+            "Haven is {distance} from a star of radius {radius} -- its docks are in reach of the eruptions"
         );
     }
 
@@ -1024,7 +1036,7 @@ mod haven_spawn_tests {
         let nearest_edge = nearest_possible_planet_edge(radius);
         let distance = spawn_to_star();
         assert!(
-            distance < nearest_edge,
+            distance + crate::world::home_base::HAVEN_EXTENT / 2.0 < nearest_edge,
             "spawn is {distance} out; a planet's inner edge can reach {nearest_edge}, \
              so a solid world can sweep through the station"
         );
@@ -1038,7 +1050,7 @@ mod haven_spawn_tests {
     fn the_spawn_is_not_half_a_million_units_from_home() {
         let distance = spawn_to_star();
         assert!(
-            distance < 150_000.0,
+            distance < 300_000.0,
             "spawn is {distance} from Haven's star; the old value was 492,000 and that \
              is what made the home system unvisitable"
         );
@@ -1054,9 +1066,9 @@ mod haven_spawn_tests {
         // Across the range of first-planet sizes and gaps the walk can roll.
         for first_radius in [10_000.0f32, 30_000.0, 60_000.0] {
             for gap in [crate::celestial::spawning::ORBIT_GAP_MIN, 140_000.0] {
-                let orbit = radius + first_radius + gap;
+                let orbit = radius + crate::celestial::sun::room_round(radius) + first_radius + gap;
                 let planets = [PlanetPath { semi_major_axis: orbit, eccentricity: 0.0, radius: first_radius }];
-                let field = HAVEN_LOCAL_CENTER + asteroid_field_offset(radius, &planets, bearing);
+                let field = HAVEN_LOCAL_CENTER + asteroid_field_offset(crate::celestial::sun::wave_edge(radius), &planets, bearing);
                 let from_spawn = field.distance(STATION_POS);
                 assert!(
                     from_spawn < FIELD_SPREAD * 2.0,

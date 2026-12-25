@@ -240,6 +240,61 @@ pub fn sparks(at: Vec2, dir: Vec2, energy: f32, count: usize) -> Vec<Flare> {
     out
 }
 
+/// A bolt from `from` to `to`: jagged, forked, gone in a blink, and the plate
+/// it lands on left hot.
+pub fn lightning(from: Vec2, to: Vec2, rng: &mut impl Rng) -> Vec<Flare> {
+    let blue = Vec3::new(0.45, 0.62, 1.0);
+    let mut lit = vec![
+        Flare::new(Shape::Glow, to, Vec2::splat(1_100.0), blue * 0.9, 0.28),
+        Flare::new(Shape::Glow, to, Vec2::splat(260.0), Vec3::new(1.0, 0.8, 0.7) * 1.3, 0.6),
+        Flare::new(Shape::Glow, (from + to) / 2.0, Vec2::splat(from.distance(to) * 1.3), blue * 0.22, 0.35),
+    ];
+    let bits = 9;
+    let side = (to - from).normalize_or(Vec2::X).perp();
+    let mut last = from;
+    for i in 1..=bits {
+        let t = i as f32 / bits as f32;
+        let sway = if i == bits { 0.0 } else { rng.gen_range(-1.0..1.0) * from.distance(to) * 0.055 };
+        let next = from.lerp(to, t) + side * sway;
+        let leg = next - last;
+        lit.push(Flare::new(Shape::Beam, (last + next) / 2.0, Vec2::new(leg.length() * 1.03, 70.0), blue * 1.5, rng.gen_range(0.18..0.30)).turned(leg.to_angle()));
+        if i < bits && rng.gen_bool(0.35) {
+            let fork = Vec2::from_angle(rng.gen_range(-0.9..0.9)).rotate(leg) * rng.gen_range(0.6..1.4);
+            lit.push(Flare::new(Shape::Beam, next + fork / 2.0, Vec2::new(fork.length(), 38.0), blue * 0.9, 0.16).turned(fork.to_angle()));
+        }
+        last = next;
+    }
+    lit.extend(sparks(to, -(to - from).normalize_or(Vec2::X), 0.8, 12));
+    lit
+}
+
+/// Plates at `hot` cooking in a sun: each glows, and now and then one spits
+/// embers `out`, away from the star. With `wave`, an eruption is breaking over
+/// them and every one of them flares.
+pub fn scorching(hot: &[Vec2], out: Vec2, wave: bool, rng: &mut impl Rng) -> Vec<Flare> {
+    let orange = Vec3::new(1.0, 0.36, 0.08);
+    // A long hull shows as many as a short one can: enough to outline it.
+    let most = if wave { 60 } else { 26 };
+    let step = (hot.len() / most).max(1);
+    let mut lit = Vec::new();
+    for at in hot.iter().skip(rng.gen_range(0..step)).step_by(step) {
+        let life = rng.gen_range(0.5..0.9);
+        lit.push(Flare::new(Shape::Glow, *at, Vec2::splat(rng.gen_range(130.0..210.0)), orange * if wave { 1.3 } else { 0.5 }, life));
+        if wave || rng.gen_bool(0.25) {
+            let way = Vec2::from_angle(rng.gen_range(-0.7..0.7)).rotate(out);
+            lit.push(
+                Flare::new(Shape::Streak, *at, Vec2::new(46.0, 5.0), whiter(orange, 0.4) * 1.3, rng.gen_range(0.4..0.9))
+                    .moving(way * rng.gen_range(250.0..700.0), 1.6)
+                    .turned(way.to_angle()),
+            );
+        }
+        if wave {
+            lit.push(Flare::new(Shape::Fire, *at, Vec2::splat(rng.gen_range(120.0..260.0)), orange, rng.gen_range(0.5..1.0)).moving(out * 260.0, 1.5).growing(1.8));
+        }
+    }
+    lit
+}
+
 /// A laser from `from` to `to`, `wide` its glow's width.
 pub fn beam(from: Vec2, to: Vec2, wide: f32, colour: Color, life: f32) -> Vec<Flare> {
     let c = linear(colour);

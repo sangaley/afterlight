@@ -32,6 +32,10 @@ pub enum DamageSource {
     Collision,
     Explosion,
     Fire,
+    /// The sun's heat or an eruption (celestial::sun).
+    Sun,
+    /// An ion storm's (celestial::nebula).
+    Lightning,
     /// Another ship's guns.
     Gunfire,
 }

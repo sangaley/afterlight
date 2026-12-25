@@ -410,7 +410,7 @@ pub fn fine_px(design: &Design) -> usize {
 /// ship keeps its own faction's paint (a visitor looks like one), while the
 /// station's own metal is in the owner's. At Haven everything is one gunmetal.
 pub fn painted_as(key: BakeKey) -> BakeKey {
-    if key.2 == 0 || !super::raft::library().contains_key(key.0) {
+    if key.2 == 0 || super::raft::ship(key.0).is_none() {
         return key;
     }
     let own = super::raft_life::faction_named(super::raft::faction_of(key.0)).and_then(|f| super::station_style::OWNERS.iter().position(|o| *o == f));
@@ -714,13 +714,14 @@ pub fn evict_unused_bakes(
     mut next: Local<f32>,
     mut bakes: ResMut<RaftBakes>,
     hulls: Query<&RaftHull>,
+    far: Query<&crate::ai_ship::preview::Preview>,
 ) {
     let now = time.elapsed_secs();
     if now < *next {
         return;
     }
     *next = now + 30.0;
-    let used: HashSet<BakeKey> = hulls.iter().map(|h| painted_as(h.key)).collect();
+    let used: HashSet<BakeKey> = hulls.iter().map(|h| h.key).chain(far.iter().filter_map(|p| p.key)).map(painted_as).collect();
     let gone = bakes.forget_unused(&used, BAKES_KEPT);
     if gone > 0 {
         debug!("RaftBakes: let go of {gone} unused pictures");

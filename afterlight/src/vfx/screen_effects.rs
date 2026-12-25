@@ -16,6 +16,10 @@ pub struct ScreenOverlay;
 #[derive(Component)]
 pub struct RadiationOverlay;
 
+/// Marker for the sun's glare
+#[derive(Component)]
+pub struct HeatOverlay;
+
 /// Marker for gravity warning overlay
 #[derive(Component)]
 pub struct GravityOverlay;
@@ -34,7 +38,7 @@ pub fn update_screen_effects(
     existing_rad: Query<Entity, With<RadiationOverlay>>,
     existing_grav: Query<Entity, With<GravityOverlay>>,
     existing_o2: Query<Entity, With<OxygenWarningOverlay>>,
-    time: Res<Time>,
+    sun: (Option<Res<crate::celestial::sun::SolarWeather>>, Query<Entity, With<HeatOverlay>>),
 ) {
     let Ok(ship_transform) = ship_query.single() else { return };
     let ship_pos = ship_transform.translation.truncate();
@@ -44,6 +48,27 @@ pub fn update_screen_effects(
     // any leftover overlay entity from before this change (e.g. a loaded save).
     for entity in existing_rad.iter() {
         commands.entity(entity).despawn();
+    }
+
+    // === THE SUN'S HEAT, and an eruption breaking over you ===
+    let (weather, burning) = &sun;
+    let glare = weather.as_ref().map_or(0.0, |w| w.heat * 0.12 + w.flash * 0.24).min(0.32);
+    if glare > 0.005 {
+        let tint = BackgroundColor(Color::srgba(1.0, 0.42, 0.10, glare));
+        if let Ok(overlay) = burning.single() {
+            commands.entity(overlay).insert(tint);
+        } else if burning.is_empty() {
+            commands.spawn((
+                Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() },
+                tint,
+                ZIndex(4),
+                HeatOverlay,
+            ));
+        }
+    } else {
+        for entity in burning.iter() {
+            commands.entity(entity).despawn();
+        }
     }
 
     // === GRAVITY PROXIMITY OVERLAY ===
@@ -83,5 +108,4 @@ pub fn update_screen_effects(
     for entity in existing_o2.iter() {
         commands.entity(entity).despawn();
     }
-    let _ = &time;
 }

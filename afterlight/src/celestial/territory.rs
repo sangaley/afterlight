@@ -54,6 +54,29 @@ pub fn danger_of(def: &StarSystemDef) -> f32 {
     def.haunt.or(def.faction).map_or(0.0, faction_power)
 }
 
+/// The highest difficulty there is.
+pub const HARDEST: u32 = 20;
+
+/// How hard a system is, 1 to 20, for the number over it on the map: mostly
+/// whose ships are in it (their power also sets how many there are), more in
+/// a capital, a little for how deep it lies. A haunted one goes by what
+/// haunts it. None once the dark has it.
+pub fn difficulty(def: &StarSystemDef) -> Option<u32> {
+    if crate::narrative::front::is_taken(def) {
+        return None;
+    }
+    if def.id == 0 {
+        return Some(1);
+    }
+    let deep = (def.galaxy_pos.length() / super::galaxy::GALAXY_RADIUS).clamp(0.0, 1.0) * 2.5;
+    let level = match (def.haunt, def.faction) {
+        (Some(boss), _) => 10.0 + faction_power(boss) * 1.25,
+        (None, Some(owner)) => 1.0 + faction_power(owner) * 3.5 + deep + if def.capital { 6.0 } else { 0.0 },
+        (None, None) => 1.0 + deep,
+    };
+    Some((level.round() as u32).clamp(1, HARDEST))
+}
+
 /// Deal the generated systems out. `systems[0]` is Haven and stays nobody's;
 /// the rest are sorted nearest-first from Haven.
 pub fn assign_territory(systems: &mut [StarSystemDef]) {
@@ -778,6 +801,30 @@ mod tests {
                 assert!(apart == 0 || (seed, apart) == (0, 0), "seed {seed}: {f:?} has {apart} of {} systems cut off", mine.len());
             }
         }
+    }
+
+    /// The number over a system: Haven is the easiest, a boss's lair the
+    /// hardest, and there is a spread between.
+    #[test]
+    fn difficulty_runs_from_haven_to_the_bosses() {
+        let mut galaxy = crate::celestial::galaxy::generate_galaxy_map(42);
+        let of = |s: &StarSystemDef| difficulty(s).unwrap();
+        assert_eq!(of(&galaxy.systems[0]), 1);
+        let hardest = galaxy.systems.iter().map(of).max().unwrap();
+        assert_eq!(hardest, HARDEST);
+        for s in galaxy.systems.iter().filter(|s| s.haunt.is_some()) {
+            assert!(of(s) >= 17, "{}: {}", s.name, of(s));
+        }
+        let kinds: std::collections::HashSet<u32> = galaxy.systems.iter().map(of).collect();
+        assert!(kinds.len() >= 8, "only {} different numbers", kinds.len());
+        // It follows who holds it, and says nothing of one that is gone.
+        let s = galaxy.systems.iter_mut().find(|s| s.haunt.is_none() && !s.capital && s.id != 0).unwrap();
+        s.faction = Some(AiShipType::TheSilence);
+        let quiet = of(s);
+        s.faction = Some(AiShipType::TerranHegemony);
+        assert!(of(s) > quiet + 5);
+        s.dark = crate::narrative::front::TAKEN;
+        assert_eq!(difficulty(s), None);
     }
 
     #[test]

@@ -94,6 +94,8 @@ impl Plugin for ShipPlugin {
                         .after(ship_input)
                         .after(crate::combat::targeting::aim_lock_input)
                         .in_set(ShipSet::Input),
+                    // After it: it starts by taking the thrust off.
+                    keep_range::hold_by_wreck.after(keep_range::keep_range).in_set(ShipSet::Input),
                     keep_range::draw_keep_range.run_if(in_state(GameState::Exploring)),
                 ),
             )
