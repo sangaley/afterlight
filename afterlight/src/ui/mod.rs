@@ -986,7 +986,7 @@ fn setup_ui(mut commands: Commands) {
                 )).with_children(|strip| {
                     strip.spawn((Text::new("CSS HALYARD"), TextFont { font_size: FontSize::Px(ThemeFonts::BODY_SMALL), ..default() }, TextColor(Sheet::TITLE)));
                     strip.spawn(Node { column_gap: Val::Px(6.0), align_items: AlignItems::Center, ..default() }).with_children(|t| {
-                        t.spawn((Text::new("thrust"), TextFont { font_size: FontSize::Px(ThemeFonts::TINY), ..default() }, TextColor(Sheet::LABEL)));
+                        t.spawn((Text::new("THR"), TextFont { font_size: FontSize::Px(ThemeFonts::TINY), ..default() }, TextColor(Sheet::LABEL)));
                         t.spawn((Text::new("0%"), TextFont { font_size: FontSize::Px(ThemeFonts::TINY), ..default() }, TextColor(ThemeColors::TEXT_SECONDARY), ThrusterText));
                         t.spawn(Node { width: Val::Px(40.0), ..default() }).with_children(|w| {
                             spawn_hairline(w, ThemeColors::ACCENT_CYAN, HudBar { kind: HudBarKind::Thrust });
@@ -1106,15 +1106,20 @@ fn toggle_flight_toolbar_visibility(
 /// The set of useful actions differs sharply between flying, sitting docked,
 /// and each build sub-mode, so the bar is rebuilt rather than filtered.
 fn rebuild_action_toolbar(
+    lesson: Option<Res<crate::tutorial::Tutorial>>,
+    mut was_training: Local<bool>,
     mut commands: Commands,
     game_state: Res<State<GameState>>,
     build_state: Res<State<BuildState>>,
     bars: Query<(Entity, Option<&Children>), With<FlightToolbar>>,
 ) {
     use theme::*;
-    if !game_state.is_changed() && !build_state.is_changed() {
+    let training = lesson.is_some_and(|t| t.active)
+        && *game_state.get() == GameState::Exploring && *build_state.get() == BuildState::Inactive;
+    if !game_state.is_changed() && !build_state.is_changed() && *was_training == training {
         return;
     }
+    *was_training = training;
     let actions = toolbar_actions(game_state.get(), build_state.get());
     for (bar, children) in bars.iter() {
         if let Some(children) = children {
@@ -1124,6 +1129,9 @@ fn rebuild_action_toolbar(
         }
         commands.entity(bar).with_children(|toolbar| {
             for a in actions {
+                if training && !matches!(a.key, KeyCode::Period | KeyCode::KeyQ | KeyCode::KeyZ | KeyCode::Tab | KeyCode::KeyF) {
+                    continue;
+                }
                 toolbar.spawn((
                     Node {
                         padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
@@ -1742,7 +1750,8 @@ pub fn update_hud_secondary(
     currency: Res<Currency>,
     staffing_state: Res<StaffingState>,
     time: Res<Time>,
-    ship_query: Query<(Entity, &ShipPhysics), With<Ship>>,
+    ship_query: Query<(Entity, &ShipPhysics, Option<&Velocity>, Option<&crate::celestial::components::WarpCharging>), With<Ship>>,
+    docking: Option<Res<crate::world::docking::Docking>>,
     weapon_query: Query<(&Weapon, &Module, &ChildOf, Option<&crate::combat::gun_assembly::GunAssembly>)>,
     mut fuel_query: Query<(&mut Text, &mut TextColor), (With<FuelText>, Without<ThrusterText>, Without<AmmoText>, Without<NoiseText>, Without<CreditsText>, Without<CrewText>)>,
     mut thruster_text_query: Query<(&mut Text, &mut TextColor), (With<ThrusterText>, Without<FuelText>, Without<AmmoText>, Without<NoiseText>, Without<CreditsText>, Without<CrewText>)>,
@@ -1763,7 +1772,7 @@ pub fn update_hud_secondary(
     use theme::*;
     let (ammo_container_query, ammo_line_query, mut commands, mut last_ammo_snapshot) = ammo_ui;
     let (inventory, mut cargo_query) = cargo_ui;
-    let Ok((player_ship, physics)) = ship_query.single() else { return };
+    let Ok((player_ship, physics, velocity, charge)) = ship_query.single() else { return };
 
     // Fuel
     let fuel_pct = if fuel_state.max_fuel > 0.0 {
@@ -1802,16 +1811,23 @@ pub fn update_hud_secondary(
         }
     }
 
-    // Throttle
-    if let Ok((mut text, mut text_color)) = thruster_text_query.single_mut() {
-        let pct = (thrust_avg * 100.0).round() as i32;
-        if throttle < -0.02 {
-            text.0 = format!("{}% REV", pct);
-            text_color.0 = ThemeColors::ACCENT_ORANGE;
+    if let Ok((mut text, mut color)) = thruster_text_query.single_mut() {
+        let v = velocity.map_or(Vec2::ZERO, |v| v.0);
+        let speed = v.length();
+        let motion = if let Some(charge) = charge {
+            format!("Warp {:.0}%  G cancel", charge.charge_timer.fraction() * 100.0)
+        } else if docking.is_some_and(|d| d.busy()) {
+            "Auto helm".into()
+        } else if speed > 1.0 {
+            let bearing = (v.to_angle() / std::f32::consts::FRAC_PI_4).round() as i32;
+            let direction = ["E", "NE", "N", "NW", "W", "SW", "S", "SE"][bearing.rem_euclid(8) as usize];
+            format!("{speed:.0} m/s {direction}  Shift brake")
         } else {
-            text.0 = format!("{}%", pct);
-            text_color.0 = ThemeColors::TEXT_PRIMARY;
-        }
+            "Stopped".into()
+        };
+        let status = format!("{:.0}%  {motion}", throttle * 100.0);
+        if text.0 != status { text.0 = status; }
+        color.0 = if throttle < -0.02 { ThemeColors::ACCENT_ORANGE } else { ThemeColors::TEXT_PRIMARY };
     }
 
     // Ammo — one line per weapon on the player's own ship, not a
@@ -4402,8 +4418,8 @@ fn spawn_docking_menu(
             Node {
                 // A fixed width: the sheet used to shrink and grow to each
                 // tab's contents and jump on screen as you switched.
-                width: Val::Px(800.0),
-                max_width: Val::Percent(80.0),
+                width: Val::Px(960.0),
+                max_width: Val::Percent(92.0),
                 height: Val::Percent(100.0),
                 flex_direction: FlexDirection::Column,
                 border: UiRect::left(Val::Px(1.0)),
@@ -4543,14 +4559,20 @@ fn spawn_docking_menu(
                 {
                     for &tab in DockTab::at(owner.is_some()).iter().filter(|t| **t != DockTab::Market) {
                         body.spawn((
-                            Node { display: Display::None, flex_direction: FlexDirection::Column, flex_grow: 1.0, row_gap: Val::Px(8.0), ..default() },
+                            Node {
+                                display: Display::None, flex_direction: FlexDirection::Column,
+                                flex_grow: 1.0, flex_basis: Val::Px(0.0), min_width: Val::Px(0.0),
+                                min_height: Val::Px(0.0), overflow: Overflow::scroll_y(),
+                                row_gap: Val::Px(8.0), ..default()
+                            },
+                            ScrollPosition::default(), windows::framework::ScrollsOnWheel,
                             DockTabPanel(tab),
                         ));
                     }
                 }
 
                 // Your ship, and what's in the hold.
-                body.spawn(Node { flex_direction: FlexDirection::Column, width: Val::Px(240.0), flex_shrink: 0.0, row_gap: Val::Px(6.0), ..default() })
+                body.spawn(Node { flex_direction: FlexDirection::Column, width: Val::Percent(21.0), flex_shrink: 0.0, row_gap: Val::Px(6.0), ..default() })
                     .with_children(|side| {
                         let card = |side: &mut ChildSpawnerCommands, title: &str, lines: Vec<(String, Color)>| {
                             side.spawn((

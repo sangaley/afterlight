@@ -295,8 +295,12 @@ pub fn box_lines(leads: &Leads, chosen: LeadKind) -> Vec<(String, bool)> {
     leads.0.iter().map(|l| (format!("{} {:<8} {}", if l.kind == chosen { ">" } else { " " }, l.kind.label(), l.short), l.kind == chosen)).collect()
 }
 
-fn refresh_leads_box(leads: Res<Leads>, contacts: Res<Contacts>, mut lines: Query<(&LeadsLine, &mut Text, &mut TextColor)>) {
+fn refresh_leads_box(tutorial: Option<Res<crate::tutorial::Tutorial>>, mut boxes: Query<&mut Node, With<LeadsBox>>, leads: Res<Leads>, contacts: Res<Contacts>, mut lines: Query<(&LeadsLine, &mut Text, &mut TextColor)>) {
     use crate::ui::theme::ThemeColors;
+    for mut node in &mut boxes {
+        let display = if tutorial.as_ref().is_some_and(|t| t.active) { Display::None } else { Display::Flex };
+        if node.display != display { node.display = display; }
+    }
     let want = box_lines(&leads, contacts.story.lead);
     for (line, mut text, mut color) in &mut lines {
         let Some((words, lit)) = want.get(line.0) else { continue };

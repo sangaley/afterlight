@@ -364,6 +364,7 @@ pub fn fight_framing_zoom(reach: f32, view_height: f32) -> f32 {
 /// of it, on screen -- easing out and back in on its own. Zoom by hand
 /// during the fight and the camera is yours until it's over.
 fn frame_the_fight(
+    tutorial: Option<Res<crate::tutorial::Tutorial>>,
     mut camera_state: ResMut<CameraState>,
     ship: Query<(Entity, &Transform), With<Ship>>,
     enemies: Query<
@@ -382,7 +383,12 @@ fn frame_the_fight(
         .map(|(tf, _, _, _, collider)| tf.translation.truncate().distance(at) + collider.map_or(0.0, |c| c.bound_radius))
         .filter(|reach| *reach <= SENSOR_RANGE)
         .fold(None, |a: Option<f32>, r| Some(a.map_or(r, |a| a.min(r))));
-    let Some(reach) = nearest else {
+    // A ping identifies the practice target before its AI starts attacking.
+    let practice = tutorial.and_then(|t| t.combat_target())
+        .and_then(|id| enemies.get(id).ok())
+        .map(|(tf, _, _, _, collider)| tf.translation.truncate().distance(at)
+            + collider.map_or(0.0, |c| c.bound_radius));
+    let Some(reach) = practice.or(nearest) else {
         // The fight's over: the next one frames itself again.
         if camera_state.fight_zoom.is_some() || camera_state.fight_framing_off {
             camera_state.fight_zoom = None;

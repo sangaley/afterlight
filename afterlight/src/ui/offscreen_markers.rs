@@ -21,7 +21,7 @@ use super::theme::{ThemeColors, ThemeFonts};
 pub const MARKER_RANGE: f32 = 70_000.0;
 
 /// Size of one marker (chevron over a range label), in UI pixels.
-const MARKER_SIZE: Vec2 = Vec2::new(56.0, 32.0);
+const MARKER_SIZE: Vec2 = Vec2::new(136.0, 32.0);
 
 /// How far in from each screen edge the marker centres sit. Top and bottom are
 /// deeper so markers clear the vitals bar and the control hints.
@@ -177,6 +177,8 @@ pub fn update_offscreen_markers(
         Query<(Entity, &Transform, &crate::narrative::summit::StoryTarget)>,
         Query<(Entity, &Transform, &crate::narrative::summit::StoryBeacon)>,
     ),
+    tutorial: Option<Res<crate::tutorial::Tutorial>>,
+    positions: Query<&Transform>,
     ui_scale: Res<bevy::ui::UiScale>,
     panels: Query<(&ComputedNode, &bevy::ui::UiGlobalTransform), Or<(With<super::ShipSheet>, With<super::RightColumn>, With<super::FlightToolbar>, With<crate::radar::RadarDisplay>)>>,
 ) {
@@ -254,6 +256,21 @@ pub fn update_offscreen_markers(
         }
     }
 
+    if let Some(lesson) = tutorial.as_deref().filter(|t| t.active) {
+        wanted.retain(|id, _| ships.get(*id).is_ok_and(|(_, _, t)| t.is_some_and(|t| t.entity == Some(player))));
+        if let Some(id) = lesson.combat_target() {
+            if let Ok(tf) = positions.get(id) {
+                let pos = tf.translation.truncate();
+                let delta = pos - cam;
+                let offset = Vec2::new(delta.x, -delta.y) / scale;
+                let (centre, bearing) = edge_point(offset, screen, INSETS)
+                    .unwrap_or((screen * 0.5 + offset - Vec2::Y * 48.0, std::f32::consts::FRAC_PI_2));
+                let name = if lesson.pending() == Some(crate::tutorial::Advance::Salvage) { "WRECK" } else { "RAIDER" };
+                wanted.insert(id, (centre, bearing, ThemeColors::ACCENT_ORANGE,
+                    format!("{name} {}", super::format_range_km(pos.distance(home)))));
+            }
+        }
+    }
     let panels: Vec<Rect> = panels
         .iter()
         .filter(|(node, _)| node.size().min_element() > 1.0)

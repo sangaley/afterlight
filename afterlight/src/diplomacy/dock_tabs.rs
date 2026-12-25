@@ -236,7 +236,7 @@ pub fn lapse_offers(mut work: ResMut<Jobs>) {
 pub fn refresh_dock_tabs(
     mut commands: Commands,
     windows: Query<Ref<DockTabState>, With<DockingOverlay>>,
-    mut panels: Query<(Entity, &DockTabPanel, &mut Node)>,
+    mut panels: Query<(Entity, &DockTabPanel, &mut Node, Option<&mut ScrollPosition>)>,
     mut buttons: Query<(&DockTabButton, &mut BackgroundColor, &mut BorderColor, &Children)>,
     mut button_text: Query<&mut TextColor>,
     mut footer: Query<&mut Text, With<DockFooterHint>>,
@@ -252,10 +252,13 @@ pub fn refresh_dock_tabs(
         return;
     }
     let (sim, galaxy, war, standing, streaming, time) = world;
-    for (entity, panel, mut node) in panels.iter_mut() {
+    for (entity, panel, mut node, scroll) in panels.iter_mut() {
         let show = panel.0 == state.tab;
         node.display = if show { Display::Flex } else { Display::None };
         if show && panel.0 != DockTab::Market {
+            if state.is_changed() {
+                if let Some(mut scroll) = scroll { scroll.0.y = 0.0; }
+            }
             commands.entity(entity).despawn_related::<Children>();
             let owner = market.dock_terms.as_ref().and_then(|t| t.faction);
             match panel.0 {
@@ -282,7 +285,7 @@ pub fn refresh_dock_tabs(
             DockTab::Market => "Click a line to pick it, or Up / Down",
             DockTab::Bar => "Click a tab, or Q / E",
             DockTab::Military => "Click a module to pick it, or Up / Down",
-            DockTab::Comm => "Click who you want to talk to, or Up / Down",
+            DockTab::Comm => "Click who you want to talk to, or Up / Down. Scroll for details",
         };
         if text.0 != want {
             text.0 = want.to_string();
@@ -303,7 +306,7 @@ pub fn refresh_dock_tabs(
 fn fill(commands: &mut Commands, parent: Entity, row_gap: f32, build: impl FnOnce(&mut ChildSpawnerCommands)) {
     commands.entity(parent).with_children(|p| {
         p.spawn((
-            Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(row_gap), flex_grow: 1.0, ..default() },
+            Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(row_gap), flex_shrink: 0.0, flex_grow: 1.0, ..default() },
             DockTabContent,
         ))
         .with_children(build);
@@ -557,7 +560,7 @@ fn fill_comm(
         }
         p.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(12.0), ..default() }).with_children(|row| {
             // Who's here.
-            row.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Px(270.0), flex_shrink: 0.0, ..default() })
+            row.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Percent(29.0), flex_shrink: 0.0, ..default() })
                 .with_children(|list| {
                     list.spawn(line(if relay { "ON THE RELAY" } else { "CONTACTS" }, ThemeFonts::CAPTION, ThemeColors::TEXT_MUTED));
                     for (i, def) in here.iter().enumerate() {
@@ -588,7 +591,7 @@ fn fill_comm(
             let scene = super::talk::Scene::at(contacts, galaxy, streaming.loaded_system);
             let said = if waiting { summit::relay_wait(galaxy) } else { super::talk::quote(def, contacts, work, &scene) };
             row.spawn((
-                Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(8.0), padding: UiRect::all(Val::Px(16.0)), flex_grow: 1.0, ..default() },
+                Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(8.0), padding: UiRect::all(Val::Px(12.0)), flex_basis: Val::Px(0.0), min_width: Val::Px(0.0), flex_grow: 1.0, ..default() },
                 BackgroundColor(ThemeColors::BG_CARD),
             )).with_children(|d| {
                 d.spawn(line(def.name.clone(), ThemeFonts::H3, ThemeColors::TEXT_TITLE));

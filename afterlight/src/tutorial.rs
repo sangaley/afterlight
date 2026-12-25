@@ -71,7 +71,7 @@ const TUTORIAL_ENEMY_RANGE: f32 = 700.0;
 
 /// Width of the station services sheet (ui::spawn_docking_menu), which the
 /// card keeps clear of while it's open.
-const SERVICES_SHEET: f32 = 800.0;
+const SERVICES_SHEET: f32 = 960.0;
 
 /// One guided step: how it's completed. What the card says for it is data,
 /// in two voices: Marlow's while he lives, the ship's own once he doesn't
@@ -166,6 +166,13 @@ impl Tutorial {
         self.looked_inside = false;
     }
 
+    pub fn combat_target(&self) -> Option<Entity> {
+        match self.pending() {
+            Some(Advance::Lock | Advance::Kill | Advance::Salvage) => self.enemy,
+            _ => None,
+        }
+    }
+
     fn current(&self) -> Option<&'static TutorialStep> {
         STEPS.get(self.step)
     }
@@ -220,7 +227,23 @@ impl Plugin for TutorialPlugin {
                 (spawn_tutorial_enemy, tame_tutorial_enemy)
                     .run_if(in_state(GameState::Exploring)),
             )
-            .add_systems(Update, (advance_tutorial, update_tutorial_card).chain());
+            .add_systems(Update, (finish_on_departure, advance_tutorial, update_tutorial_card).chain());
+    }
+}
+
+// An interstellar jump leaves the practice encounter behind.
+fn finish_on_departure(
+    mut jumps: MessageReader<crate::celestial::events::WarpJumpCompleted>,
+    mut tutorial: ResMut<Tutorial>,
+    mut notifications: MessageWriter<ShowNotification>,
+) {
+    if jumps.read().count() > 0 && tutorial.active {
+        tutorial.active = false;
+        notifications.write(ShowNotification {
+            message: "Left training space. Follow LEADS for your next destination.".into(),
+            notification_type: NotificationType::Info,
+            duration: 5.0,
+        });
     }
 }
 
@@ -253,7 +276,7 @@ fn spawn_tutorial_card(mut commands: Commands) {
                     Node {
                         flex_direction: FlexDirection::Column,
                         width: Val::Px(460.0),
-                        max_width: Val::Percent(92.0),
+                        max_width: Val::Percent(96.0),
                         border: UiRect::all(Val::Px(1.0)),
                         ..default()
                     },
@@ -390,6 +413,7 @@ fn advance_tutorial(
     station_tabs: Query<&crate::components::DockTabState>,
     contacts: Option<Res<crate::diplomacy::contacts::Contacts>>,
     keyboard: Res<ButtonInput<KeyCode>>,
+    enemies: Query<(), With<TutorialEnemy>>,
     wreck_q: Query<(), With<AiShipWreck>>,
     eva_q: Query<(), With<EvaSalvaging>>,
     see_inside: Res<crate::vfx::ship_roof::SeeInside>,
@@ -399,6 +423,23 @@ fn advance_tutorial(
 ) {
     if !tutorial.active {
         return;
+    }
+
+    // If streaming or cleanup removed the lesson target, do not ask the
+    // player to lock or salvage an entity that no longer exists.
+    if tutorial.combat_target().is_some_and(|id| !enemies.contains(id)) {
+        tutorial.step = STEPS.iter().position(|s| s.advance == Advance::Dock).unwrap();
+        notifications.write(ShowNotification {
+            message: "Contact lost. Dock at a station to continue training.".into(),
+            notification_type: NotificationType::Info, duration: 4.0,
+        });
+    }
+
+    // Docking early is a valid way out of a missed combat encounter.
+    if *state.get() == GameState::StationDocked
+        && matches!(tutorial.pending(), Some(Advance::Scan | Advance::Lock | Advance::Kill | Advance::Salvage))
+    {
+        tutorial.step = STEPS.iter().position(|s| s.advance == Advance::Dock).unwrap();
     }
 
     // Semicolon dismisses training at any point (avoids ESC, which pauses).
@@ -417,6 +458,10 @@ fn advance_tutorial(
         return;
     };
     let in_space = *state.get() == GameState::Exploring;
+    if step.advance == Advance::Lock && tutorial.enemy.is_some_and(|e| wreck_q.contains(e)) {
+        tutorial.step += 2;
+        return;
+    }
     let completed = match step.advance {
         Advance::Launch => in_space, // launched from the station into open space
         Advance::Continue => keyboard.just_pressed(KeyCode::Space),
@@ -474,6 +519,8 @@ fn advance_tutorial(
 fn update_tutorial_card(
     tutorial: Res<Tutorial>,
     state: Res<State<GameState>>,
+    docking: Option<Res<crate::world::docking::Docking>>,
+    board: Query<(), With<crate::contracts::ui::MissionBoardPanel>>,
     mut root_q: Query<(&mut Visibility, &mut Node), With<TutorialRoot>>,
     services: Query<(), With<crate::components::DockingOverlay>>,
     contacts: Option<Res<crate::diplomacy::contacts::Contacts>>,
@@ -482,7 +529,8 @@ fn update_tutorial_card(
     mut prog_q: Query<&mut Text, (With<TutorialProgressText>, Without<TutorialBodyText>, Without<TutorialFooterText>)>,
     mut foot_q: Query<&mut Text, (With<TutorialFooterText>, Without<TutorialBodyText>, Without<TutorialProgressText>)>,
 ) {
-    let showing = tutorial.active
+    let showing = tutorial.active && board.is_empty()
+        && !docking.is_some_and(|d| d.busy())
         && matches!(*state.get(), GameState::StationDocked | GameState::Exploring)
         && tutorial.current().is_some();
 
@@ -556,6 +604,33 @@ mod dock_step_tests {
         app.insert_resource(Tutorial { active: true, step: dock_step(), ..default() });
         app.add_systems(Update, advance_tutorial);
         app
+    }
+
+    #[test]
+    fn missing_practice_target_offers_docking_instead_of_an_impossible_lock() {
+        let mut app = app_berthed_in(GameState::Exploring);
+        let id = app.world_mut().spawn(TutorialEnemy).id();
+        {
+            let mut lesson = app.world_mut().resource_mut::<Tutorial>();
+            lesson.step = STEPS.iter().position(|s| s.advance == Advance::Lock).unwrap();
+            lesson.enemy = Some(id);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<Tutorial>().pending(), Some(Advance::Lock));
+        app.world_mut().despawn(id);
+        app.update();
+        assert_eq!(app.world().resource::<Tutorial>().pending(), Some(Advance::Dock));
+    }
+
+    #[test]
+    fn jumping_away_releases_the_training_objective() {
+        use crate::celestial::events::WarpJumpCompleted;
+        let mut app = app_berthed_in(GameState::Exploring);
+        app.add_message::<WarpJumpCompleted>();
+        app.add_systems(Update, finish_on_departure);
+        app.world_mut().write_message(WarpJumpCompleted { system_id: Some(1) });
+        app.update();
+        assert_eq!(app.world().resource::<Tutorial>().pending(), None);
     }
 
     /// "Fly back to your home station" is answered by a station berth.

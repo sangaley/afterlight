@@ -177,10 +177,12 @@ fn watch_curtain(
 
     let waiting = still_coming(&coming);
     if let Ok(mut text) = note.single_mut() {
-        let line = waiting.clone().unwrap_or_else(|| "Ready".into());
-        if text.0 != line {
-            text.0 = line;
-        }
+        let elapsed = (now - up) as u64;
+        let line = match &waiting {
+            Some(stage) => format!("{stage}   {elapsed}s"),
+            None => "Ready".into(),
+        };
+        if text.0 != line { text.0 = line; }
     }
     let ready_for = match waiting {
         None => now - *curtain.ready_since.get_or_insert(now),

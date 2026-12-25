@@ -717,6 +717,7 @@ pub struct TrafficNote;
 /// Fly the ship along the sequence, after physics so nothing undoes it.
 #[allow(clippy::too_many_arguments)]
 pub fn run_docking(
+    tutorial: Option<Res<crate::tutorial::Tutorial>>,
     mut commands: Commands,
     time: Res<Time>,
     keyboard: Res<ButtonInput<KeyCode>>,
@@ -867,7 +868,8 @@ pub fn run_docking(
         for (e, ..) in &walkway {
             commands.entity(e).despawn();
         }
-        vel.0 = lane_dir * if skip { 0.0 } else { speed };
+        // Let a first-time pilot read the instruments without coasting away.
+        vel.0 = lane_dir * if skip || tutorial.is_some_and(|t| t.active) { 0.0 } else { speed };
         physics.throttle = 0.0;
         // Clear of the berth: anyone may have it now.
         docking.berth = None;

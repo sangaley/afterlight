@@ -50,32 +50,32 @@
    "ship": "Core online. No deck chief answers. Berthed at Haven. Launch: [Enter]."
   },
   {
-   "marlow": "The block at the bottom right is the ship. HULL is what's still holding, POWER is reactor output against what we're drawing, FUEL burns whenever you thrust, and CREW is us. Keep an eye on all four.",
-   "ship": "Bottom right: ship status. HULL is what still holds. POWER is reactor output against draw. FUEL burns under thrust. CREW is the hands aboard. All four matter."
+   "marlow": "You're clear. Bottom right shows speed and direction, even with the drive at zero. Hold [Shift] to brake if you drift.",
+   "ship": "Clear of the berth. Speed and direction are at bottom right. Hold [Shift] to brake."
   },
   {
-   "marlow": "The nose follows your cursor. [W] burns forward, [S] backs off, [A] and [D] slide us sideways. Give her a push.",
-   "ship": "The nose follows the cursor. [W] burns forward, [S] reverses, [A] and [D] translate sideways. Apply thrust."
+   "marlow": "Point the nose with your cursor. Tap [W] to move, then hold [Shift] to stop. [S] reverses, [A] and [D] slide sideways.",
+   "ship": "Point with the cursor. Tap [W] to fly forward. Hold [Shift] to brake."
   },
   {
-   "marlow": "Press [.] to look inside the hull. That's all of us in there, and the air we breathe. [Q] shows the air itself. Press [.] again to come back out.",
-   "ship": "[.] shows the inside of the hull: the crew, and the air they breathe. [Q] shows the air itself. [.] again returns outside."
+   "marlow": "Take a look at the crew. Press [.] (period) to go inside, then [.] again to return. [Q] shows the air.",
+   "ship": "Press [.] (period) to look inside. [Q] shows air. Press [.] again to return."
   },
   {
-   "marlow": "Out here you find things by listening. [Z] pings the radar: anything in range shows up. Try it.",
-   "ship": "Contacts are found by listening. [Z] pings the radar. Anything in range answers."
+   "marlow": "Let's listen. Press [Z] to ping. Watch for the orange RAIDER marker.",
+   "ship": "Press [Z] to ping and reveal the orange RAIDER marker."
   },
   {
-   "marlow": "Contact. A raider, a light one. Right-click it to lock on. We'll hold the best range for our guns on our own.",
-   "ship": "Contact: one raider, light. Right-click it to lock on. Best gun range is held automatically."
+   "marlow": "There she is. Press [Enter] to lock the raider, even off screen. Or right-click her hull to pick a spot. We'll hold range.",
+   "ship": "Press [Enter] to lock the raider from any view. Right-click a hull block for precision."
   },
   {
-   "marlow": "Hold [Space] or the left button to fire. The turrets turn by themselves; the big one is slow, but it hits like a hammer. Don't waste shells on empty space.",
-   "ship": "[Space] or the left button fires. Turrets train themselves. The large one is slow and hits hardest. Shells are finite."
+   "marlow": "Hold [Space] to fire. Watch the range close. Lost the lock? [Enter] picks her up again.",
+   "ship": "Hold [Space] to fire. [Enter] restores the target lock."
   },
   {
-   "marlow": "Scratch one. The pay is in the wreck: get in close and press [F]. Anyone off shift suits up and strips it.",
-   "ship": "Target destroyed. The value is in the wreck. Close in and press [F]. Off-shift crew suit up and strip it."
+   "marlow": "One down. Follow WRECK and press [F] up close to send the salvage crew. If you'd rather head home, dock at Haven.",
+   "ship": "Close on WRECK and press [F] to salvage, or dock to continue training."
   },
   {
    "marlow": "What they carry back is cargo, not credits. We sell it at a station. Hunt, salvage, sell, build: that's how the Halyard gets stronger.",
@@ -94,8 +94,8 @@
    "ship": "[B] opens the shipyard. Every block placed draws power: match it with reactors. The Guns tab lists ready-made guns, then the parts to build others. Outside the yard, right-click a gun to tune its shells."
   },
   {
-   "marlow": "Shut the shipyard with [B]. [U] opens the station's services: fuel, repairs, selling what we salvage. The tabs run along the top, and [E] turns to the next. Find the Comm directory. At a faction's port that's where the people with work are, and who we work for decides who shoots at us.",
-   "ship": "Shut the shipyard with [B]. [U] opens the station's services: fuel, repairs, selling salvage. Tabs run along the top, and [E] turns to the next. Find the Comm directory. At a faction's port it lists the people with work. Who is worked for decides who opens fire."
+   "marlow": "Close the yard [B]. Open services [U], then tap [E] until you reach Comm. That's where the work is.",
+   "ship": "Close the yard [B]. Open services [U]. Cycle tabs with [E] to Comm."
   },
   {
    "marlow": "[C] is the roster, [H] to hire. A station nobody's manning runs at a fraction. We're what make her work.",

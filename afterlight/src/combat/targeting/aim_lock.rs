@@ -62,21 +62,29 @@ impl AimLock {
 pub fn aim_lock_input(
     mouse: Res<ButtonInput<MouseButton>>,
     keyboard: Res<ButtonInput<KeyCode>>,
+    tutorial: Option<Res<crate::tutorial::Tutorial>>,
     mut marks: ResMut<super::auto_engage::MarkedTargets>,
     windows: Query<&Window>,
     camera_query: Query<(&Camera, &GlobalTransform), With<crate::camera::MainCamera>>,
     mut lock: ResMut<AimLock>,
     mut selection: ResMut<TargetSelection>,
+    roots: Query<&GlobalTransform, With<AiShip>>,
     blocks: Query<(Entity, &GlobalTransform, &OwnedByAiShip, Option<&Module>, Option<&HullSegment>)>,
     mut notifications: MessageWriter<ShowNotification>,
 ) {
     lock.click_consumed = false;
-    if !mouse.just_pressed(MouseButton::Right) { return; }
+    let practice = tutorial.as_ref()
+        .filter(|t| t.pending() != Some(crate::tutorial::Advance::Salvage))
+        .and_then(|t| t.combat_target())
+        .filter(|_| keyboard.just_pressed(KeyCode::Enter));
+    if practice.is_none() && !mouse.just_pressed(MouseButton::Right) { return; }
 
     let Ok(window) = windows.single() else { return };
     let Ok((camera, cam_gt)) = camera_query.single() else { return };
-    let Some(cursor) = window.cursor_position()
-        .and_then(|p| camera.viewport_to_world_2d(cam_gt, p).ok())
+    // Use the centre of the training ship even when it is off screen.
+    let Some(cursor) = practice.and_then(|e| roots.get(e).ok().map(|tf| tf.translation().truncate()))
+        .or_else(|| window.cursor_position()
+        .and_then(|p| camera.viewport_to_world_2d(cam_gt, p).ok()))
     else { return };
 
     // Nearest LIVE block to the cursor. Dead blocks are skipped so clicking a
@@ -93,7 +101,7 @@ pub fn aim_lock_input(
 
         let pos = gt.translation().truncate();
         let dist = cursor.distance(pos);
-        if dist > PICK_RADIUS { continue; }
+        if practice.map_or(dist > PICK_RADIUS, |e| owned.root != e) { continue; }
         if best.as_ref().is_some_and(|(_, _, _, d, _)| *d <= dist) { continue; }
 
         let name = match (module, hull) {
@@ -105,7 +113,7 @@ pub fn aim_lock_input(
 
     lock.click_consumed = true;
 
-    if keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+    if practice.is_none() && keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
         let Some((_, ship, ..)) = best else { return };
         if marks.ships.contains(&ship) {
             marks.ships.retain(|e| *e != ship);

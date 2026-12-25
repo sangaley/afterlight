@@ -114,6 +114,7 @@ fn update_expedition_hud(
     exp: Res<Expedition>,
     state: Res<State<GameState>>,
     build: Res<State<crate::states::BuildState>>,
+    tutorial: Option<Res<crate::tutorial::Tutorial>>,
     mut hud: Query<(&mut Text, &mut TextColor, &mut Visibility), With<ExpeditionHudText>>,
     streaming: Res<crate::celestial::resources::SystemStreamingManager>,
     ship: Query<&Transform, With<crate::components::Ship>>,
@@ -130,7 +131,7 @@ fn update_expedition_hud(
     // ending -- nor over the shipyard, where it sat on top of the cargo panel
     // in the same corner and the two read as one garbled block.
     let building = *build.get() != crate::states::BuildState::Inactive;
-    let showing = !building
+    let showing = !building && !tutorial.is_some_and(|t| t.active)
         && matches!(*state.get(), GameState::Exploring | GameState::StationDocked);
     *vis = if showing { Visibility::Inherited } else { Visibility::Hidden };
     if !showing {
