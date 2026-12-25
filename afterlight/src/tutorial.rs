@@ -54,8 +54,11 @@ pub enum Advance {
     Crew,      // opened the crew menu
 }
 
-/// How much tougher the training raider is than its class.
-const TUTORIAL_ENEMY_TOUGHNESS: f32 = 4.0;
+/// How much tougher the training raider is than its class. It was 4 against the
+/// old starting ship, which put out five times the damage: a skiff came apart
+/// in one salvo and there was no fight to learn from. Against the four guns
+/// you start with now, as it is built is about right (`first_fight_tests`).
+const TUTORIAL_ENEMY_TOUGHNESS: f32 = 1.0;
 
 /// How far off the player's bow the training raider spawns. Off-screen at the
 /// default zoom (~±1150 x ±650 world units visible) so it can't just be seen,
@@ -363,8 +366,6 @@ fn spawn_tutorial_enemy(
         &registry,
         &asset_server,
     );
-    // A skiff this light came apart in one salvo, two seconds in: there was
-    // no fight to learn from.
     commands.entity(enemy).insert((TutorialEnemy, spawner::Hardened(TUTORIAL_ENEMY_TOUGHNESS)));
     tutorial.enemy = Some(enemy);
     tutorial.enemy_spawned = true;

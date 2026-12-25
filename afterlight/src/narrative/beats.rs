@@ -200,8 +200,9 @@ fn place_the_meridian(
 /// How far ahead those raiders are when you arrive: on the markers and the
 /// sensors, with time to turn to meet them. At 7 km they were on top of you.
 const RAIDERS_OUT: f32 = 24_000.0;
-/// How much tougher they are than their class, the lightest there is.
-const RAIDER_TOUGHNESS: f32 = 2.0;
+/// How much tougher they are than their class, the lightest there is. It was 2
+/// when the starting ship had five times the firepower.
+const RAIDER_TOUGHNESS: f32 = 1.0;
 
 /// Marks the raiders the Abbess's second job sends you after.
 #[derive(Component)]
