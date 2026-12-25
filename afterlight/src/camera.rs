@@ -45,6 +45,20 @@ pub struct CameraState {
     /// Zoomed by hand during the current fight: the framing leaves the
     /// camera to you until the fight is over.
     pub fight_framing_off: bool,
+    /// The builder's own view of the ship, while it's open.
+    pub build: Option<BuildView>,
+    /// How far the view sits from the ship for it, easing there and back.
+    pub build_pan: Vec2,
+}
+
+/// Where the builder's camera is: its zoom, and the point it looks at from
+/// the ship's middle, in world units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildView {
+    pub zoom: f32,
+    pub pan: Vec2,
+    /// How far from the ship it may look: its farthest block.
+    reach: f32,
 }
 
 impl Default for CameraState {
@@ -68,6 +82,8 @@ impl Default for CameraState {
             user_zoomed: false,
             fight_zoom: None,
             fight_framing_off: false,
+            build: None,
+            build_pan: Vec2::ZERO,
         }
     }
 }
@@ -178,6 +194,7 @@ impl Plugin for CameraPlugin {
                     camera_zoom_input,
                     frame_ship_until_player_zooms,
                     frame_the_fight,
+                    frame_the_build,
                     camera_shake_on_damage,
                     camera_shake_on_kill,
                     camera_shake_update,
@@ -278,8 +295,20 @@ fn camera_zoom_input(
             .is_some_and(|n| n.x.abs() <= 0.5 && n.y.abs() <= 0.5)
     }) || crate::ui::windows::framework::cursor_over_scroll_list(&scroll_lists, cursor);
 
+    let window = windows.single().ok();
     for event in scroll_events.read() {
         if over_build_panel { continue; }
+        // In the builder the wheel zooms on what's under the cursor, so
+        // zooming out and in again somewhere else is also how you get there.
+        if let Some(view) = camera_state.build.as_mut() {
+            let notches = match event.unit {
+                bevy::input::mouse::MouseScrollUnit::Line => event.y,
+                bevy::input::mouse::MouseScrollUnit::Pixel => event.y * 0.04,
+            };
+            let from_middle = window.and_then(|w| w.cursor_position().map(|c| (c - w.size() / 2.0) * Vec2::new(1.0, -1.0)));
+            view.zoom_on(from_middle.unwrap_or_default(), notches);
+            continue;
+        }
         camera_state.user_zoomed = true;
         if camera_state.fight_zoom.is_some() {
             camera_state.fight_framing_off = true;
@@ -297,6 +326,14 @@ fn camera_zoom_input(
 
     // Keyboard zoom: +/= zooms in, -/_ zooms out (plus numpad variants)
     let kb_speed = 1.5 * time.delta_secs();
+    if let Some(view) = camera_state.build.as_mut() {
+        let way = |keys: [KeyCode; 2]| if keyboard.any_pressed(keys) { 1.0 } else { 0.0 };
+        let way = way([KeyCode::Equal, KeyCode::NumpadAdd]) - way([KeyCode::Minus, KeyCode::NumpadSubtract]);
+        if way != 0.0 {
+            view.zoom_on(Vec2::ZERO, way * 10.0 * time.delta_secs());
+        }
+        return;
+    }
     if keyboard.pressed(KeyCode::Equal) || keyboard.pressed(KeyCode::NumpadAdd) {
         camera_state.user_zoomed = true;
         camera_state.fight_framing_off |= camera_state.fight_zoom.is_some();
@@ -362,6 +399,72 @@ fn frame_the_fight(
     if camera_state.fight_zoom != Some(want) {
         camera_state.fight_zoom = Some(want);
     }
+}
+
+impl BuildView {
+    /// The whole ship, as large as the space clear of the builder's panels
+    /// allows. `middle` and `half` are its box from its own middle, turned
+    /// as it lies; `view` the window; `below` and `above` what the panels
+    /// take of it, all in pixels.
+    pub fn fit(middle: Vec2, half: Vec2, view: Vec2, below: f32, above: f32) -> Self {
+        // Room to add to it: a block and a half all round.
+        let half = half + Vec2::splat(66.0 * 1.5);
+        let clear = Vec2::new(view.x - 2.0 * BUILD_SIDES, view.y - below - above).max(Vec2::splat(120.0));
+        let zoom = (2.0 * half / clear).max_element().max(CLOSEST_BUILD);
+        // The middle of the clear space is above the middle of the window.
+        Self { zoom, pan: middle - Vec2::new(0.0, (below - above) / 2.0 * zoom), reach: middle.length() + half.length() }
+    }
+
+    /// Zoom by `notches` of the wheel, keeping the point `from_middle` pixels
+    /// from the middle of the view where it is.
+    pub fn zoom_on(&mut self, from_middle: Vec2, notches: f32) {
+        let to = (self.zoom * (-0.1 * notches).exp()).clamp(0.5, 12.0);
+        self.pan = (self.pan + from_middle * (self.zoom - to)).clamp_length_max(self.reach);
+        self.zoom = to;
+    }
+}
+
+/// Pixels the builder's panels take: tabs and items along the bottom, the
+/// title corner along the top, key list and paint down the sides.
+const BUILD_BELOW: f32 = 176.0;
+const BUILD_ABOVE: f32 = 40.0;
+const BUILD_SIDES: f32 = 200.0;
+/// However small the ship, a block needn't be bigger than this makes it.
+const CLOSEST_BUILD: f32 = 1.0;
+
+/// Opening the builder brings the camera in on the ship; closing it gives
+/// back the view there was.
+fn frame_the_build(
+    mut camera_state: ResMut<CameraState>,
+    state: Res<State<GameState>>,
+    build: Option<Res<State<crate::states::BuildState>>>,
+    ships: Query<(&Transform, &Children), With<Ship>>,
+    blocks: Query<&Transform, Or<(With<Module>, With<HullSegment>)>>,
+    windows: Query<&Window>,
+    ui_scale: Option<Res<bevy::ui::UiScale>>,
+) {
+    let building = *state.get() == GameState::StationDocked && build.is_some_and(|b| *b.get() != crate::states::BuildState::Inactive);
+    if !building {
+        if camera_state.build.is_some() {
+            camera_state.build = None;
+        }
+        return;
+    }
+    if camera_state.build.is_some() {
+        return;
+    }
+    let (Ok((ship, children)), Some(window)) = (ships.single(), windows.iter().next()) else { return };
+    let (mut lo, mut hi) = (Vec2::MAX, Vec2::MIN);
+    for block in children.iter().filter_map(|c| blocks.get(c).ok()) {
+        let at = (ship.rotation * block.translation).truncate();
+        lo = lo.min(at - Vec2::splat(CELL_HALF_DIAGONAL));
+        hi = hi.max(at + Vec2::splat(CELL_HALF_DIAGONAL));
+    }
+    if lo.x > hi.x {
+        (lo, hi) = (Vec2::splat(-330.0), Vec2::splat(330.0));
+    }
+    let scale = ui_scale.map_or(1.0, |s| s.0);
+    camera_state.build = Some(BuildView::fit((lo + hi) / 2.0, (hi - lo) / 2.0, window.size(), BUILD_BELOW * scale, BUILD_ABOVE * scale));
 }
 
 /// Pulls the camera back far enough to see past the ship, and keeps doing it
@@ -503,7 +606,7 @@ fn free_look_input(
 /// Smoothly follows the ship with the camera, applies zoom and shake
 pub(crate) fn camera_follow_ship(
     time: Res<Time>,
-    camera_state: Res<CameraState>,
+    mut camera_state: ResMut<CameraState>,
     pin: Option<Res<CameraPin>>,
     ship_query: Query<&Transform, (With<Ship>, Without<MainCamera>)>,
     mut camera_query: Query<(&mut Transform, &mut Projection), (With<MainCamera>, Without<Ship>)>,
@@ -512,11 +615,22 @@ pub(crate) fn camera_follow_ship(
     let Ok((mut cam_transform, mut projection)) = camera_query.single_mut() else { return };
     let Projection::Orthographic(ref mut projection) = *projection else { return };
 
+    // The builder's own framing, there and back at the pace the zoom eases.
+    let ease = (5.0 * time.delta_secs()).min(1.0);
+    let build_pan = camera_state.build.map_or(Vec2::ZERO, |b| b.pan);
+    if camera_state.build_pan != build_pan {
+        let mut now = camera_state.build_pan.lerp(build_pan, ease);
+        if now.distance(build_pan) < 0.5 {
+            now = build_pan;
+        }
+        camera_state.build_pan = now;
+    }
+
     // Target position with shake offset and free-look pan
     let look_at = pin.and_then(|p| p.0).unwrap_or(ship_transform.translation.truncate());
     let target = Vec3::new(
-        look_at.x + camera_state.shake_offset.x + camera_state.free_look_offset.x,
-        look_at.y + camera_state.shake_offset.y + camera_state.free_look_offset.y,
+        look_at.x + camera_state.shake_offset.x + camera_state.free_look_offset.x + camera_state.build_pan.x,
+        look_at.y + camera_state.shake_offset.y + camera_state.free_look_offset.y + camera_state.build_pan.y,
         cam_transform.translation.z,
     );
 
@@ -524,8 +638,11 @@ pub(crate) fn camera_follow_ship(
     cam_transform.translation = target;
 
     // Smooth zoom: never closer than a fight in progress needs.
-    let target_scale = camera_state.fight_zoom.map_or(camera_state.zoom, |z| camera_state.zoom.max(z));
-    projection.scale = projection.scale + (target_scale - projection.scale) * 5.0 * time.delta_secs();
+    let target_scale = match camera_state.build {
+        Some(view) => view.zoom,
+        None => camera_state.fight_zoom.map_or(camera_state.zoom, |z| camera_state.zoom.max(z)),
+    };
+    projection.scale += (target_scale - projection.scale) * ease;
 }
 
 /// Dynamic background based on celestial proximity.
@@ -667,5 +784,52 @@ mod fight_framing_tests {
         let zoom = fight_framing_zoom(7000.0, 720.0);
         assert!(zoom * 720.0 / 2.0 > 7000.0, "half the view covers the enemy: {zoom}");
         assert!(zoom < 30.0);
+    }
+}
+
+#[cfg(test)]
+mod build_view_tests {
+    use super::*;
+
+    const VIEW: Vec2 = Vec2::new(1280.0, 720.0);
+
+    /// Where a point `at` from the ship's middle lands, in pixels from the
+    /// middle of the window.
+    fn seen(v: &BuildView, at: Vec2) -> Vec2 {
+        (at - v.pan) / v.zoom
+    }
+
+    /// All of the ship is in the space the panels leave, small ship or big.
+    #[test]
+    fn the_whole_ship_is_clear_of_the_panels() {
+        for (middle, half) in [(Vec2::ZERO, Vec2::new(200.0, 300.0)), (Vec2::new(40.0, -120.0), Vec2::new(1_500.0, 900.0)), (Vec2::ZERO, Vec2::new(400.0, 2_100.0))] {
+            let v = BuildView::fit(middle, half, VIEW, BUILD_BELOW, BUILD_ABOVE);
+            for corner in [Vec2::ONE, Vec2::NEG_ONE, Vec2::new(1.0, -1.0), Vec2::new(-1.0, 1.0)] {
+                let p = seen(&v, middle + half * corner);
+                assert!(p.x.abs() <= 640.0 - BUILD_SIDES, "{p} off to the side");
+                assert!(p.y <= 360.0 - BUILD_ABOVE && p.y >= -360.0 + BUILD_BELOW, "{p} under a panel");
+            }
+        }
+    }
+
+    /// It is closer in than flying was.
+    #[test]
+    fn it_zooms_in() {
+        for r in [500.0, 1_000.0, 2_000.0] {
+            let v = BuildView::fit(Vec2::ZERO, Vec2::splat(r * 0.7), VIEW, BUILD_BELOW, BUILD_ABOVE);
+            assert!(v.zoom < framing_zoom(r, VIEW.y), "{} against {}", v.zoom, framing_zoom(r, VIEW.y));
+        }
+    }
+
+    /// What's under the cursor stays under it.
+    #[test]
+    fn the_wheel_zooms_on_the_cursor() {
+        let mut v = BuildView::fit(Vec2::ZERO, Vec2::splat(1_000.0), VIEW, BUILD_BELOW, BUILD_ABOVE);
+        let cursor = Vec2::new(150.0, 90.0);
+        let under = v.pan + cursor * v.zoom;
+        v.zoom_on(cursor, 3.0);
+        assert!(seen(&v, under).distance(cursor) < 0.01);
+        v.zoom_on(Vec2::new(-400.0, 0.0), -500.0);
+        assert!(v.zoom <= 12.0 && v.pan.length() <= v.reach + 0.01);
     }
 }

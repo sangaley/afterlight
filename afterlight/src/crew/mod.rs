@@ -8,6 +8,7 @@ use crate::building::rooms::RoomMap;
 pub mod animation;
 pub mod burial;
 pub mod suits;
+pub mod eva_route;
 pub mod eva_salvage;
 pub mod hiring;
 pub mod names;
@@ -149,7 +150,7 @@ impl Plugin for CrewPlugin {
             .add_systems(
                 Update,
                 (
-                    hiring::toggle_hiring_board,
+                    hiring::toggle_hiring_board.run_if(in_state(crate::states::BuildState::Inactive)),
                     hiring::hiring_board_input,
                     hiring::update_hiring_display,
                 )

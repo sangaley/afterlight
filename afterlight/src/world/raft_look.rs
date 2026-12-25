@@ -104,16 +104,16 @@ impl Drop for Busy {
 }
 
 impl ShipLooks {
-    /// Every picture of the city painted over and up, nothing waiting: what
-    /// the loading curtain (ui::loading) waits for.
-    pub fn settled(&self, bakes: &RaftBakes) -> bool {
-        self.busy.load(std::sync::atomic::Ordering::Relaxed) == 0
-            && self.queue.is_empty()
-            && self.staged.is_empty()
-            && self.done.lock().map_or(true, |d| d.is_empty())
-            && self.missed.lock().map_or(true, |m| m.is_empty())
-            && self.laid_out.lock().map_or(true, |l| l.is_empty())
-            && bakes.pictures().all(|(_, body, _)| self.painted.contains(&body.id()))
+    /// How much of painting the city over is still to do: pictures not
+    /// started, and the looks, jobs and results still on their way.
+    pub fn left(&self, bakes: &RaftBakes) -> usize {
+        bakes.pictures().filter(|(_, body, _)| !self.painted.contains(&body.id())).count()
+            + self.busy.load(std::sync::atomic::Ordering::Relaxed)
+            + self.queue.len()
+            + self.staged.len()
+            + self.done.lock().map_or(0, |d| d.len())
+            + self.missed.lock().map_or(0, |m| m.len())
+            + self.laid_out.lock().map_or(0, |l| l.len())
     }
 }
 

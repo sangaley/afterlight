@@ -321,6 +321,21 @@ pub fn beside_port(pos: Vec2, at: Vec2, extent: f32) -> Vec2 {
     at + (pos - at).normalize_or(Vec2::X) * (extent + DASH_SHORT)
 }
 
+/// Where a dash aimed at `target` comes out, with this system's starport (its
+/// place now, and its reach) where it is: one aimed beside the starport comes
+/// out beside it. The aim was taken when the charge began, on a point that
+/// moves with its planet, and stopped a little short of it at that: it came
+/// out just past where F docks, every time.
+pub fn landing(target: Vec2, port: Option<(Vec2, f32)>) -> Vec2 {
+    match port {
+        Some((at, extent)) if (extent..extent + DOCK_REACH + NEAR_AIM).contains(&target.distance(at)) => beside_port(target, at, extent),
+        _ => target,
+    }
+}
+
+/// How far past docking reach still counts as aimed at the starport.
+const NEAR_AIM: f32 = 6_000.0;
+
 /// Whether a job in hand wants the starport of system `here`: its cargo is
 /// for that port and no other station there takes it.
 fn work_for_port(jobs: &crate::diplomacy::jobs::Jobs, here: u32) -> bool {
@@ -329,8 +344,31 @@ fn work_for_port(jobs: &crate::diplomacy::jobs::Jobs, here: u32) -> bool {
     })
 }
 
+/// Whether you're bound for the starport of system `id`: the goal is there;
+/// or the goal is somewhere else altogether and you've brought this port's
+/// cargo along. (A goal here that isn't the port comes first.)
+fn wants_port(goal: &super::direction::Goal, jobs: Option<&crate::diplomacy::jobs::Jobs>, id: u32) -> bool {
+    match goal.0.system {
+        Some(to) if to == id => goal.0.aim == super::summit::Aim::Port,
+        _ => jobs.is_some_and(|j| work_for_port(j, id)),
+    }
+}
+
+/// A jump charging toward the starport you're bound for: have it built on the
+/// way, and come out beside it (diplomacy::stations).
+fn port_ahead(
+    goal: Res<super::direction::Goal>,
+    jobs: Option<Res<crate::diplomacy::jobs::Jobs>>,
+    preload: Option<ResMut<crate::celestial::resources::WarpPreload>>,
+) {
+    let Some(mut preload) = preload else { return };
+    if !preload.port && preload.incoming().is_some_and(|id| wants_port(&goal, jobs.as_deref(), id)) {
+        preload.port = true;
+    }
+}
+
 /// How far past its hull a starport takes F to dock (diplomacy::stations).
-const DOCK_REACH: f32 = 3_500.0;
+const DOCK_REACH: f32 = crate::diplomacy::stations::DOCK_MARGIN;
 
 /// The jump lands by the system's outpost; the faction's starport, where the
 /// people are, can be well over a hundred kilometres off (a first player
@@ -350,17 +388,12 @@ fn approach_the_port(
     jobs: Option<Res<crate::diplomacy::jobs::Jobs>>,
 ) {
     let here = streaming.loaded_system;
-    // The goal is this system's starport; or the goal is somewhere else
-    // altogether and you've brought this port's cargo along. (A goal here
-    // that isn't the port comes first.)
-    let wanted = match goal.0.system {
-        Some(id) if Some(id) == here => goal.0.aim == super::summit::Aim::Port,
-        _ => here.is_some_and(|id| jobs.as_ref().is_some_and(|j| work_for_port(j, id))),
-    };
+    let wanted = here.is_some_and(|id| wants_port(&goal, jobs.as_deref(), id));
     let post = ports.post.filter(|p| Some(p.0) == here && wanted);
     // A jump into the system the goal's starport is in comes out in its
     // lane, not by the outpost a hundred kilometres off: the far side of
-    // the system cost a third of the tank to dash across, every visit. The
+    // the system cost a third of the tank to dash across, every visit.
+    // Usually the jump has seen to it already (`port_ahead`); if not, the
     // starport's place is only known once its planet is out, a frame or two
     // after arrival, so the drop waits for it (a few seconds at most).
     for jump in arrived.read() {
@@ -376,6 +409,9 @@ fn approach_the_port(
                 tf.translation.x = point.x;
                 tf.translation.y = point.y;
                 vel.0 = Vec2::ZERO;
+            }
+            // Either way you're beside it.
+            if at.distance(tf.translation.truncate()) < extent + DOCK_REACH + DASH_FROM {
                 notes.write(ShowNotification { message: "The drive brings you out by the starport. [F] docks.".into(), notification_type: NotificationType::Info, duration: 5.0 });
             }
             approach.drop_into = None;
@@ -437,7 +473,7 @@ impl Plugin for CoursePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Course>()
             .init_resource::<Approach>()
-            .add_systems(Update, (drop_course_on_another_pick, set_course, follow_course, approach_the_port).chain().run_if(in_state(GameState::Exploring)))
+            .add_systems(Update, (drop_course_on_another_pick, set_course, follow_course, port_ahead, approach_the_port).chain().run_if(in_state(GameState::Exploring)))
             .add_systems(OnEnter(GameState::MainMenu), forget_on_new_run);
     }
 }
@@ -608,12 +644,31 @@ mod course_tests {
         let far = Vec2::new(140_000.0, 0.0);
         let p = dash_point(far, at, 9_000.0).expect("no dash 140 km out");
         assert!((p.x - (9_000.0 + DASH_SHORT)).abs() < 1.0 && p.y.abs() < 1.0, "{p:?}");
-        assert!(p.distance(at) < 9_000.0 + 3_500.0, "the dash stops inside docking reach");
+        assert!(p.distance(at) < 9_000.0 + DOCK_REACH, "the dash stops inside docking reach");
         assert!(dash_point(Vec2::new(20_000.0, 0.0), at, 9_000.0).is_none(), "dashing a short way");
         // A big city: 30 km from its middle is already at its edge.
         assert!(dash_point(Vec2::new(30_000.0, 0.0), at, 24_000.0).is_none(), "dashing when F would dock");
         let line = approach_line(&Approach { far_km: Some(140.0), ..default() }).unwrap();
         assert!(line.contains("140 km") && line.contains("[G]") && line.contains("[F]"), "{line}");
+    }
+
+    /// A dash aimed there comes out where F docks, though it stops 3,000 short
+    /// of its aim and the starport has moved on since; one aimed anywhere
+    /// else is left alone.
+    #[test]
+    fn the_dash_comes_out_in_reach_of_the_dock() {
+        let extent = 20_000.0;
+        let from = Vec2::new(-160_000.0, 40_000.0);
+        let aim = dash_point(from, Vec2::ZERO, extent).unwrap();
+        let short = aim + (from - aim).normalize() * 3_000.0;
+        for moved in [Vec2::ZERO, Vec2::new(900.0, -600.0), Vec2::new(-1_500.0, 400.0)] {
+            let out = landing(short, Some((moved, extent)));
+            let past = out.distance(moved) - extent;
+            assert!((0.0..DOCK_REACH - 4_000.0).contains(&past), "{past} past its reach");
+        }
+        let elsewhere = Vec2::new(90_000.0, 0.0);
+        assert_eq!(landing(elsewhere, Some((Vec2::ZERO, extent))), elsewhere);
+        assert_eq!(landing(elsewhere, None), elsewhere);
     }
 
     /// The dash point goes only into an empty slot or one this set; a point

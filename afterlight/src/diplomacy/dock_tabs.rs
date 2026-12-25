@@ -24,6 +24,7 @@ use crate::celestial::territory::{border_factions, BorderWar};
 use crate::components::*;
 use crate::resources::MarketEvents;
 use crate::narrative::summit;
+use crate::ui::station_menu::{button_row, key_button, PickRow};
 use crate::ui::theme::{ThemeColors, ThemeFonts};
 
 /// Q / E switch tabs; in the Comm directory Up / Down pick a contact, Enter
@@ -278,12 +279,10 @@ pub fn refresh_dock_tabs(
     }
     if let Ok(mut text) = footer.single_mut() {
         let want = match state.tab {
-            DockTab::Market => "Up/Down  select    Left/Right  cargo choice    Enter  buy    Esc  undock",
-            DockTab::Bar => "Q / E  switch tab    Esc  undock",
-            DockTab::Military => "Up/Down  select    Enter  buy    Q / E  switch tab    Esc  undock",
-            // A free port's relay has nobody who holds a piece of the record.
-            DockTab::Comm if market.dock_terms.as_ref().is_some_and(|t| t.faction.is_none()) => "Up/Down  contact    Enter  talk    A  take the job    Q / E  tab    Esc  close",
-            DockTab::Comm => "Up/Down  contact    Enter  talk    A  take the job    1 / 2  story: deal or force    Q / E  tab    Esc  undock",
+            DockTab::Market => "Click a line to pick it, or Up / Down",
+            DockTab::Bar => "Click a tab, or Q / E",
+            DockTab::Military => "Click a module to pick it, or Up / Down",
+            DockTab::Comm => "Click who you want to talk to, or Up / Down",
         };
         if text.0 != want {
             text.0 = want.to_string();
@@ -569,6 +568,8 @@ fn fill_comm(
                             Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(2.0), padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)), border: UiRect::left(Val::Px(3.0)), ..default() },
                             BackgroundColor(if on { ThemeColors::BG_ELEVATED } else { ThemeColors::BG_CARD }),
                             BorderColor::all(if on { ThemeColors::ACCENT_CYAN } else { Color::NONE }),
+                            Interaction::default(),
+                            PickRow::Contact(i),
                         )).with_children(|c| {
                             let star = if def.story { "  *" } else { "" };
                             c.spawn(line(format!("{}{star}", def.name), 15.0, if on { Color::WHITE } else { ThemeColors::TEXT_PRIMARY }));
@@ -611,8 +612,14 @@ fn fill_comm(
                         w.spawn(line(job.title.clone(), 16.0, ThemeColors::TEXT_TITLE));
                         w.spawn(line(job.brief.clone(), ThemeFonts::BODY_SMALL, ThemeColors::TEXT_PRIMARY));
                         w.spawn(line(format!("Pays {} cr", job.reward), ThemeFonts::BODY_SMALL, ThemeColors::ACCENT_GREEN));
-                        let take = if held >= jobs::MAX_ACTIVE { "Your hands are full: three jobs at a time.".to_string() } else { format!("A  take the job    ({held}/{} in hand)", jobs::MAX_ACTIVE) };
-                        w.spawn(line(take, ThemeFonts::CAPTION, ThemeColors::TEXT_MUTED));
+                        if held >= jobs::MAX_ACTIVE {
+                            w.spawn(line("Your hands are full: three jobs at a time.", ThemeFonts::CAPTION, ThemeColors::TEXT_MUTED));
+                        } else {
+                            w.spawn(button_row()).with_children(|b| {
+                                key_button(b, "Take the job", "A", KeyCode::KeyA, ThemeColors::ACCENT_YELLOW);
+                                b.spawn(line(format!("{held}/{} in hand", jobs::MAX_ACTIVE), ThemeFonts::CAPTION, ThemeColors::TEXT_MUTED));
+                            });
+                        }
                     }
                     Some(job) => {
                         w.spawn(line("IN HAND", ThemeFonts::CAPTION, ThemeColors::ACCENT_YELLOW));
@@ -786,6 +793,8 @@ fn fill_military(
                 Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(3.0), padding: UiRect::axes(Val::Px(14.0), Val::Px(8.0)), border: UiRect::left(Val::Px(3.0)), ..default() },
                 BackgroundColor(if on { ThemeColors::BG_ELEVATED } else { ThemeColors::BG_CARD }),
                 BorderColor::all(if on { ThemeColors::ACCENT_CYAN } else { Color::NONE }),
+                Interaction::default(),
+                PickRow::Signature(i),
             ))
             .with_children(|row| {
                 let price = if owned { "owned".to_string() } else { format!("{} cr", sig.price) };
@@ -843,12 +852,18 @@ fn story_box(d: &mut ChildSpawnerCommands, def: &contacts::ContactDef, contacts:
             b.spawn(line(format!("IN HAND   {}", job.title), 15.0, ThemeColors::TEXT_TITLE));
             b.spawn(line(job.brief.clone(), ThemeFonts::BODY_SMALL, ThemeColors::TEXT_PRIMARY));
             b.spawn(line(format!("{}  |  pays {} cr", job.progress(), job.reward), ThemeFonts::CAPTION, ThemeColors::TEXT_SECONDARY));
-            let other = if job.story.is_some_and(|m| m.forced) { "1  change your mind: the deal" } else { "2  change your mind: force" };
-            b.spawn(line(other, ThemeFonts::CAPTION, ThemeColors::TEXT_MUTED));
+            let (other, disp, key) = if job.story.is_some_and(|m| m.forced) {
+                ("Change your mind: the deal", "1", KeyCode::Digit1)
+            } else {
+                ("Change your mind: force", "2", KeyCode::Digit2)
+            };
+            b.spawn(button_row()).with_children(|r| key_button(r, other, disp, key, ThemeColors::TEXT_SECONDARY));
         } else {
-            let deal = if n == 1 { format!("1  {}   ({} cr)", step.deal, crate::diplomacy::jobs::MINUTES_PRICE) } else { format!("1  {}", step.deal) };
-            b.spawn(line(deal, 15.0, ThemeColors::ACCENT_GREEN));
-            b.spawn(line(format!("2  {}", step.force), 15.0, ThemeColors::ACCENT_RED));
+            let deal = if n == 1 { format!("{}   ({} cr)", step.deal, crate::diplomacy::jobs::MINUTES_PRICE) } else { step.deal.to_string() };
+            b.spawn(button_row()).with_children(|r| {
+                key_button(r, &deal, "1", KeyCode::Digit1, ThemeColors::ACCENT_GREEN);
+                key_button(r, &step.force, "2", KeyCode::Digit2, ThemeColors::ACCENT_RED);
+            });
         }
     });
 }

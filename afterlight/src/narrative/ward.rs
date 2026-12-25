@@ -311,6 +311,7 @@ fn thrown_out(
         target: crate::celestial::resources::GalaxyWarpTarget::System(0),
         charge_timer: Timer::from_seconds(0.5, TimerMode::Once),
         fuel_cost: 0.0,
+        until_loaded: false,
     });
     notes.write(crate::events::ShowNotification {
         message: format!("The dark had you. It let go at Haven. {lost} of the crew didn't come back."),

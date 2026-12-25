@@ -14,6 +14,7 @@ use bevy::input::InputSystems;
 use bevy::prelude::*;
 
 use super::theme::{ThemeColors, ThemeFonts};
+use crate::celestial::far_end::StillToCome;
 use crate::events::{GameLoaded, NewExpeditionRequest};
 
 /// Shortest time the curtain stays up, in real seconds.
@@ -123,27 +124,19 @@ fn raise_curtain(
 }
 
 /// What's still coming, worst first, and how many of it.
-fn still_coming(
-    bakes: Option<&crate::world::raft_art::RaftBakes>,
-    looks: Option<&crate::world::raft_look::ShipLooks>,
-    art_left: usize,
-    roofs_left: usize,
-) -> Option<String> {
-    if let Some(bakes) = bakes {
-        if !bakes.settled() {
-            return Some("Laying out the station".into());
-        }
-        if crate::world::raft_look::ship_look() && looks.is_some_and(|l| !l.settled(bakes)) {
-            return Some("Painting the station".into());
-        }
+fn still_coming(coming: &StillToCome) -> Option<String> {
+    if coming.layouts() > 0 {
+        return Some("Laying out the station".into());
     }
-    if art_left > 0 {
-        return Some(format!("Loading art · {art_left} left"));
+    if coming.paintings() > 0 {
+        return Some("Painting the station".into());
     }
-    if roofs_left > 0 {
-        return Some(format!("Fitting hulls · {roofs_left} left"));
+    let art = coming.art();
+    if art > 0 {
+        return Some(format!("Loading art · {art} left"));
     }
-    None
+    let roofs = coming.roofs();
+    (roofs > 0).then(|| format!("Fitting hulls · {roofs} left"))
 }
 
 /// Lift it once everything has been ready for a moment (or it's been up too
@@ -154,12 +147,7 @@ fn watch_curtain(
     mut curtain: ResMut<Curtain>,
     mut clock: ResMut<Time<Virtual>>,
     real: Res<Time<Real>>,
-    assets: Res<AssetServer>,
-    images: Res<Assets<Image>>,
-    bakes: Option<Res<crate::world::raft_art::RaftBakes>>,
-    looks: Option<Res<crate::world::raft_look::ShipLooks>>,
-    sprites: Query<&Sprite>,
-    bare_roofs: Query<(), (With<crate::vfx::ship_roof::RoofFrame>, Without<crate::vfx::roof_mesh::RoofMeshes>)>,
+    coming: StillToCome,
     roots: Query<Entity, With<CurtainRoot>>,
     mut paint: Query<(&mut BackgroundColor, Option<&Children>), With<CurtainRoot>>,
     mut texts: Query<&mut TextColor>,
@@ -187,15 +175,7 @@ fn watch_curtain(
         return;
     }
 
-    let default_art = Handle::<Image>::default().id();
-    let art_left = sprites
-        .iter()
-        .filter(|s| {
-            let id = s.image.id();
-            id != default_art && !images.contains(id) && !assets.load_state(id).is_failed()
-        })
-        .count();
-    let waiting = still_coming(bakes.as_deref(), looks.as_deref(), art_left, bare_roofs.iter().count());
+    let waiting = still_coming(&coming);
     if let Ok(mut text) = note.single_mut() {
         let line = waiting.clone().unwrap_or_else(|| "Ready".into());
         if text.0 != line {

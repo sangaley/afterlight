@@ -84,6 +84,11 @@
    "text": "Wrecks are money. Fly close to it and press [F]: crew off shift suit up and strip it."
   },
   {
+   "id": "fast_time",
+   "on": "toast:Salvage detail EVA",
+   "text": "Long job? Press ] to run time at 2x, 3x, then 4x, and [ to slow it down again."
+  },
+  {
    "id": "heat",
    "on": "toast:Reactor heat at 70%",
    "text": "The reactor is running hot. Draw less power, or it shuts itself down at 100%. [U] shows where the power goes."

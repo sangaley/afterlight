@@ -125,10 +125,10 @@ fn god_keeps_the_ship(
 }
 
 #[derive(Component)]
-struct TimeChip;
+pub(crate) struct TimeChip;
 
 /// "TIME x8" at the top of the screen whenever the clock isn't running true.
-fn time_chip(mut commands: Commands, virtual_time: Res<Time<Virtual>>, mut chip: Query<(&mut Text, &mut Visibility), With<TimeChip>>) {
+pub(crate) fn time_chip(mut commands: Commands, virtual_time: Res<Time<Virtual>>, mut chip: Query<(&mut Text, &mut Visibility), With<TimeChip>>) {
     let speed = virtual_time.relative_speed();
     let Ok((mut text, mut vis)) = chip.single_mut() else {
         commands.spawn((
@@ -142,7 +142,7 @@ fn time_chip(mut commands: Commands, virtual_time: Res<Time<Virtual>>, mut chip:
         ));
         return;
     };
-    let want = if (speed - 1.0).abs() > 0.01 { Visibility::Inherited } else { Visibility::Hidden };
+    let want = if speed > 1.01 { Visibility::Inherited } else { Visibility::Hidden };
     if *vis != want {
         *vis = want;
     }
@@ -164,7 +164,7 @@ impl Plugin for DebugPlugin {
         info!("AFTERLIGHT_DEBUG=1: debug menu on backtick");
         if god_enabled() {
             info!("AFTERLIGHT_GOD=1: god mode, ] and [ to run time faster or slower");
-            app.add_systems(Update, (time_keys, time_chip).run_if(in_state(GameState::Exploring)))
+            app.add_systems(Update, time_keys.run_if(in_state(GameState::Exploring)))
                 .add_systems(PostUpdate, god_keeps_the_ship);
         }
         app.add_systems(Update, toggle_debug_menu)
@@ -624,7 +624,7 @@ fn debug_actions(
     if keyboard.just_pressed(KeyCode::Digit9) {
         let ship_type = SPAWNABLE[rng.gen_range(0..SPAWNABLE.len())];
         let angle = rng.gen_range(0.0..std::f32::consts::TAU);
-        let pos = ship_pos + Vec2::new(angle.cos(), angle.sin()) * 450.0;
+        let pos = ship_pos + Vec2::new(angle.cos(), angle.sin()) * 2_000.0;
         let entity = crate::ai_ship::spawner::spawn_ai_ship(ship_type, pos, &mut commands, &registry, &asset_server);
         commands.entity(entity).insert(DebugKillNextFrame);
         notify(&mut notifications, format!("[debug] spawning {:?} wreck", ship_type));

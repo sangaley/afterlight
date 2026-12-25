@@ -978,6 +978,7 @@ fn controls_tab(content: &mut ChildSpawnerCommands) {
                 ("Shift", "Brake"),
                 ("Space", "Fire"),
                 ("Z", "Radar ping"),
+                ("[  ]", "Time slower / faster"),
                 ("F", "Interact / dock"),
                 ("B", "Build mode"),
                 ("C", "Crew  -  M  Map"),

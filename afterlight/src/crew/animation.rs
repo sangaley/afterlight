@@ -135,10 +135,11 @@ pub fn setup_crew_atlases(
 
 /// World size of a crew sprite.
 ///
-/// Up from the old 16x16 rectangle. A cell is 66 units, so this is about a
-/// third of a tile - big enough to read as a figure, small enough that two
-/// crew pass each other in a corridor without overlapping.
-pub const CREW_SIZE: f32 = 24.0;
+/// Up from the old 16x16 rectangle, then from 24 (2026-12-25: "a little bit
+/// bigger"). A cell is 66 units, so this is under half a tile - big enough to
+/// read as a figure, small enough that two crew pass each other in a corridor
+/// without overlapping.
+pub const CREW_SIZE: f32 = 31.0;
 
 /// The crew sprite, built in one place.
 ///

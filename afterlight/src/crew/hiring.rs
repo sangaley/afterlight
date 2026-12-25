@@ -148,12 +148,16 @@ pub fn toggle_hiring_board(
                 }),
             HiringContent,
         ));
-        parent.spawn((
-            Text::new("Up/Down: Select | Enter: Hire | H: Close"),
-            TextFont { font_size: FontSize::Px(ThemeFonts::BODY), ..default() },
-            TextColor(ThemeColors::TEXT_MUTED),
-            Node { margin: UiRect::top(Val::Px(ThemeSpacing::MD)), ..default() },
-        ));
+        parent.spawn(Node { margin: UiRect::top(Val::Px(ThemeSpacing::MD)), ..crate::ui::station_menu::button_row() }).with_children(|b| {
+            use crate::ui::station_menu::key_button;
+            key_button(b, "Hire", "Enter", KeyCode::Enter, crate::ui::theme::Sheet::PICKED);
+            key_button(b, "Close", "H", KeyCode::KeyH, ThemeColors::TEXT_PRIMARY);
+            b.spawn((
+                Text::new("Click someone to pick them, or Up / Down"),
+                TextFont { font_size: FontSize::Px(ThemeFonts::CAPTION), ..default() },
+                TextColor(ThemeColors::TEXT_MUTED),
+            ));
+        });
     });
 }
 
@@ -299,6 +303,8 @@ pub fn update_hiring_display(
                     ..default()
                 },
                 BackgroundColor(if selected { ThemeColors::BG_ELEVATED } else { ThemeColors::BG_CARD }),
+                Interaction::default(),
+                crate::ui::station_menu::PickRow::Hand(i),
             )).with_children(|card| {
                 card.spawn(Node {
                     flex_direction: FlexDirection::Column,

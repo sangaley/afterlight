@@ -41,6 +41,8 @@ const SHED_FROM: f32 = 0.55;
 /// ...one every so often.
 const SHED_EVERY: f32 = 0.28;
 const MOST_COPIES: usize = 7;
+/// Seconds a copy shed while charging takes to dim away.
+const SHED_LASTS: f32 = 6.0;
 /// Seconds the light arriving ahead takes to close in.
 const ARRIVE_S: f32 = 1.0;
 /// Pixels a cell in the copies' picture.
@@ -428,6 +430,12 @@ pub fn warp_light(
         match copy.fade {
             // Shed while the ship charges: in, then dimming as it falls back.
             None => {
+                // Dimmed to nothing on a long charge: gone, and room for
+                // the next, or the trail stops with the ship still waiting.
+                if copy.age > SHED_LASTS {
+                    commands.entity(e).try_despawn();
+                    continue;
+                }
                 let a = (copy.age / 0.3).min(1.0) * 0.22 * (-copy.age / 2.5).exp();
                 sprite.color.set_alpha(a);
                 t.translation += (copy.drift * dt).extend(0.0);
@@ -487,6 +495,7 @@ pub fn warp_dash_test_hook(
             target: crate::celestial::resources::GalaxyWarpTarget::System(to.id),
             charge_timer: Timer::from_seconds(secs, TimerMode::Once),
             fuel_cost: 0.0,
+            until_loaded: false,
         });
         info!("WARP STAR test: charging {secs}s to {} ({})", to.name, to.id);
         return;

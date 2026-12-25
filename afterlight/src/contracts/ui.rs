@@ -29,7 +29,7 @@ pub struct MissionBoardContent;
 /// Tracks which contract index (in the combined available+active list) is selected.
 #[derive(Resource, Default)]
 pub struct MissionBoardSelection {
-    index: usize,
+    pub index: usize,
 }
 
 impl MissionBoardSelection {
@@ -159,22 +159,44 @@ pub fn toggle_mission_board(
         parent.spawn((
             (Node {
                     flex_direction: FlexDirection::Column,
-                    overflow: Overflow::clip(),
+                    overflow: Overflow::scroll_y(),
                     flex_grow: 1.0,
+                    // Shorter than its list when the list is long: it used
+                    // to run off the bottom and take the foot with it.
+                    flex_shrink: 1.0,
+                    flex_basis: Val::Px(0.0),
+                    min_height: Val::Px(0.0),
                     ..default()
                 }),
+            ScrollPosition::default(),
+            crate::ui::windows::framework::ScrollsOnWheel,
             MissionBoardContent,
         ));
 
         // Controls hint
         parent.spawn((
-            Text::new("Up / Down  pick    Enter  take the job    Tab  give up an active one"),
-            TextFont { font_size: FontSize::Px(ThemeFonts::TINY), ..default() },
-            TextColor(Sheet::LABEL),
-            Node { padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)), border: UiRect::top(Val::Px(1.0)), ..default() },
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(6.0),
+                flex_shrink: 0.0,
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
+                border: UiRect::top(Val::Px(1.0)),
+                ..default()
+            },
             BorderColor::all(Sheet::RULE),
-        ));
-        let _ = ThemeColors::TEXT_PRIMARY;
+        )).with_children(|foot| {
+            use crate::ui::station_menu::{button_row, key_button};
+            foot.spawn(button_row()).with_children(|b| {
+                key_button(b, "Take the job", "Enter", KeyCode::Enter, Sheet::PICKED);
+                key_button(b, "Give up a taken one", "Tab", KeyCode::Tab, ThemeColors::TEXT_PRIMARY);
+                key_button(b, "Close", "J", KeyCode::KeyJ, ThemeColors::TEXT_PRIMARY);
+            });
+            foot.spawn((
+                Text::new("Click a job to pick it, or Up / Down"),
+                TextFont { font_size: FontSize::Px(ThemeFonts::TINY), ..default() },
+                TextColor(Sheet::LABEL),
+            ));
+        });
     });
 }
 
@@ -192,6 +214,7 @@ pub fn mission_board_input(
     mut sim: ResMut<WorldSimulation>,
     mut accepted_events: MessageWriter<ContractAccepted>,
     mut notifications: MessageWriter<ShowNotification>,
+    mut list: Query<(&ComputedNode, &mut ScrollPosition), With<MissionBoardContent>>,
 ) {
     if !board_open.0 { return; }
 
@@ -208,6 +231,15 @@ pub fn mission_board_input(
     if keyboard.just_pressed(KeyCode::ArrowDown) {
         if selection.index + 1 < total_items {
             selection.index += 1;
+        }
+    }
+
+    // Keep the picked one in view: as far down the scroll as it is down the
+    // list. Not on a click, which would pull the list from under the cursor.
+    if keyboard.any_just_pressed([KeyCode::ArrowUp, KeyCode::ArrowDown]) {
+        for (node, mut scroll) in &mut list {
+            let most = ((node.content_size.y - node.size.y) * node.inverse_scale_factor).max(0.0);
+            scroll.0.y = most * selection.index as f32 / (total_items - 1).max(1) as f32;
         }
     }
 
@@ -313,10 +345,11 @@ pub fn update_mission_board_display(
 
     use crate::ui::theme::{Sheet, ThemeColors, ThemeFonts};
     // One ruled row: stars, the job, what it pays; the picked one in gold.
-    fn job_row(parent: &mut ChildSpawnerCommands, picked: bool, stars: String, title: String, pay: String, pay_color: Color) {
+    fn job_row(parent: &mut ChildSpawnerCommands, index: usize, picked: bool, stars: String, title: String, pay: String, pay_color: Color) {
         parent.spawn((
             Node {
                 display: Display::Grid,
+                flex_shrink: 0.0,
                 grid_template_columns: vec![GridTrack::px(44.0), GridTrack::flex(1.0), GridTrack::auto()],
                 column_gap: Val::Px(10.0),
                 padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
@@ -325,6 +358,8 @@ pub fn update_mission_board_display(
             },
             BackgroundColor(if picked { Sheet::ROW_PICKED } else { Color::NONE }),
             BorderColor { left: if picked { Sheet::PICKED } else { Color::NONE }, bottom: Sheet::RULE, ..BorderColor::all(Color::NONE) },
+            Interaction::default(),
+            crate::ui::station_menu::PickRow::Job(index),
         )).with_children(|row| {
             row.spawn((Text::new(stars), TextFont { font_size: FontSize::Px(ThemeFonts::TINY), ..default() }, TextColor(if picked { Sheet::PICKED } else { Sheet::LABEL })));
             row.spawn((Text::new(title), TextFont { font_size: FontSize::Px(12.5), ..default() }, TextColor(if picked { ThemeColors::TEXT_PRIMARY } else { ThemeColors::TEXT_SECONDARY })));
@@ -378,6 +413,7 @@ pub fn update_mission_board_display(
                 let deposit_text = if contract.deposit > 0 { format!("  ({} down)", contract.deposit) } else { String::new() };
                 job_row(
                     parent,
+                    global_index,
                     global_index == sel_idx,
                     contract.star_display(),
                     contract.title.clone(),
@@ -399,6 +435,7 @@ pub fn update_mission_board_display(
                 };
                 job_row(
                     parent,
+                    global_index,
                     global_index == sel_idx,
                     contract.star_display(),
                     format!("{}  ({})", contract.title, contract.reward),

@@ -5,9 +5,10 @@ use crate::resources::FuelState;
 use super::components::*;
 use super::resources::*;
 use super::events::*;
+use super::far_end::CHARGE_S;
 use super::galaxy;
 
-// Interstellar warp cost/time, scaled by galaxy-map distance (t = dist /
+// Interstellar warp cost, scaled by galaxy-map distance (t = dist /
 // GALAXY_RADIUS, 0..1) — deliberately separate from the G-key local warp
 // dash (ui/mod.rs's WARP_DASH_* constants): that's a same-system reposition
 // bounded by a ~600k-unit local map, this is a jump across the whole
@@ -28,30 +29,20 @@ use super::galaxy;
 // So reaching the far systems means staging through the middle ones, which
 // are exactly the ones that get progressively more dangerous.
 
-/// Spin-up for a jump between stars. Charge follows the same squared curve as
-/// fuel (see `interstellar_charge_time`), so a hop to a neighbour stays quick
-/// and the far edge is a real wait: 4s, about 7.5s mid-galaxy, 18s at the rim.
-///
-/// Tuned in opposite directions more than once, so the history is kept. It
-/// began at 6-60s, dead time at the keyboard; cut to 1-4s, the weight vanished
-/// and crossing the galaxy cost the same as crossing a room. Two branches then
-/// diverged -- cascade-story to 1-8s, galaxy-map-look to 4-18s -- and 4-18s
-/// is kept for a reason that is not taste. The local warp dash is capped at 3s
-/// (`ui::WARP_DASH_MAX_CHARGE`), so an interstellar jump starting at 1s would
-/// be QUICKER than crossing a system and the two drives would invert.
-/// `ui::warp_pacing_tests` pins that ordering.
-const INTERSTELLAR_BASE_CHARGE: f32 = 4.0; // seconds
-const INTERSTELLAR_MAX_EXTRA_CHARGE: f32 = 14.0;
+// How long a jump charges is not a matter of distance: it lasts as long as
+// the place it goes to takes to load (celestial::far_end), and at least
+// far_end::CHARGE_S.
+//
+// It has been tuned by distance several times -- 6-60s, 1-4s, 1-8s, 4-18s --
+// and every one of them either made you wait for a place that was ready or
+// put you out in one that wasn't. What is kept from that: the shortest jump
+// is longer than the longest dash (`ui::WARP_DASH_MAX_CHARGE`, 3s), or the
+// two drives would invert. `ui::warp_pacing_tests` pins it.
 pub(crate) const INTERSTELLAR_BASE_FUEL: f32 = 80.0;
 pub(crate) const INTERSTELLAR_MAX_EXTRA_FUEL: f32 = 1600.0;
 
-// pub(crate): reused by ui/mod.rs for the galaxy map's cost/charge preview
-// so the sidebar shows the exact numbers the jump will actually use.
-pub(crate) fn interstellar_charge_time(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    INTERSTELLAR_BASE_CHARGE + t * t * INTERSTELLAR_MAX_EXTRA_CHARGE
-}
-
+// pub(crate): reused by the galaxy map's cost preview, so the sidebar shows
+// the exact number the jump will actually use.
 pub(crate) fn interstellar_fuel_cost(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     INTERSTELLAR_BASE_FUEL + t * t * INTERSTELLAR_MAX_EXTRA_FUEL
@@ -70,9 +61,9 @@ pub(crate) fn target_galaxy_pos(galaxy_map: &GalaxyMap, target: GalaxyWarpTarget
 /// with nothing confirmed there (the galaxy map is clickable anywhere, not
 /// just discovered pips — see ui/mod.rs). With no galaxy target the same key
 /// dashes within the system instead (ui::warp_dash_input). Press once and
-/// the charge runs on its own — no need to hold the key through an
-/// 18-second charge; press again to cancel early. Charge time and fuel
-/// cost both scale with galaxy-map distance to the target.
+/// the charge runs on its own, until the far end has mostly loaded
+/// (celestial::far_end); press again to cancel early. Fuel cost scales with
+/// galaxy-map distance to the target.
 /// How far past a station's structure a warp drops your ship's root.
 ///
 /// Must stay inside `home_base::DOCK_MARGIN` or arriving "at a station" means
@@ -84,7 +75,7 @@ pub const STATION_ARRIVAL_STANDOFF: f32 = 1_400.0;
 pub fn warp_input_system(
     mut commands: Commands,
     keyboard: Res<ButtonInput<KeyCode>>,
-    time: Res<Time>,
+    time: Res<Time<Virtual>>,
     galaxy_map: Res<GalaxyMap>,
     streaming: Res<SystemStreamingManager>,
     pending: Res<PendingGalaxyWarpTarget>,
@@ -99,7 +90,7 @@ pub fn warp_input_system(
     site: Option<Res<crate::narrative::site::SitePlace>>,
 ) {
     // The key starts the charge and it runs on its own from there — no need
-    // to hold it through the whole (up to 18s) charge. A second press while
+    // to hold it through the whole charge. A second press while
     // already charging cancels instead.
     if crate::ui::warp_key_pressed(&keyboard) {
         if let Ok((entity, _)) = charging_query.single() {
@@ -186,7 +177,6 @@ pub fn warp_input_system(
                 });
                 return;
             }
-            let charge_time = interstellar_charge_time(t);
             let target_desc = match target {
                 GalaxyWarpTarget::System(id) => galaxy_map.systems.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_default(),
                 GalaxyWarpTarget::BlindPoint(_) => "uncharted space".to_string(),
@@ -195,13 +185,14 @@ pub fn warp_input_system(
             commands.entity(ship_entity).insert(WarpCharging {
                 target,
                 fuel_cost,
-                charge_timer: Timer::from_seconds(charge_time, TimerMode::Once),
+                charge_timer: Timer::from_seconds(CHARGE_S, TimerMode::Once),
+                until_loaded: true,
             });
 
             notifications.write(ShowNotification {
-                message: format!("Warp drive charging toward {}... ({:.0}s, G again to cancel)", target_desc, charge_time),
+                message: format!("Warp drive charging toward {target_desc}... (G again to cancel)"),
                 notification_type: NotificationType::Info,
-                duration: charge_time + 1.0,
+                duration: CHARGE_S + 1.0,
             });
         }
     }
@@ -209,7 +200,20 @@ pub fn warp_input_system(
     // Tick charge timer
     if let Ok((entity, mut charging)) = charging_query.single_mut() {
         let before = charging.charge_timer.fraction();
-        charging.charge_timer.tick(time.delta());
+        let done = match preload.as_ref().filter(|_| charging.until_loaded) {
+            // As far along as the loading at the far end, which starts to be
+            // counted once the preload has this jump in hand.
+            Some(p) if p.target == Some(charging.target) => {
+                let at = p.far.charge(before, super::far_end::real_seconds(&time));
+                charging.charge_timer.set_elapsed(std::time::Duration::from_secs_f32(at * CHARGE_S));
+                at >= 1.0
+            }
+            Some(_) => false,
+            None => {
+                charging.charge_timer.tick(time.delta());
+                charging.charge_timer.is_finished()
+            }
+        };
 
         // Progress notification, once: on the frame the charge crosses half.
         // It was a 50-55% window, which every frame inside it re-announced --
@@ -224,7 +228,7 @@ pub fn warp_input_system(
         }
 
         // Jump when charge completes
-        if charging.charge_timer.is_finished() {
+        if done {
             let target = charging.target;
             fuel_state.current_fuel = (fuel_state.current_fuel - charging.fuel_cost).max(0.0);
             commands.entity(entity).remove::<WarpCharging>();
@@ -515,7 +519,7 @@ pub fn preload_warp_destination(
             }
         }
         // A little way in, so a jump called off at once costs nothing.
-        let due = charge.charge_timer.fraction() >= 0.12 || charge.charge_timer.duration().as_secs_f32() - charge.charge_timer.elapsed_secs() < 3.0;
+        let due = if charge.until_loaded { preload.far.waited >= 0.5 } else { charge.charge_timer.duration().as_secs_f32() - charge.charge_timer.elapsed_secs() < 3.0 };
         if let (Some(id), None, true) = (preload.system, preload.info.as_ref(), due) {
             if streaming.loaded_system != Some(id) {
                 let was = galaxy_map.systems.iter().find(|s| s.id == id).map(|s| s.discovery);
@@ -676,20 +680,6 @@ mod cost_tests {
     #[test]
     fn short_hops_are_affordable() {
         assert!(interstellar_fuel_cost(0.2) < 200.0);
-        // Was an absolute `< 2.0`. That bound and the request to make the
-        // interstellar jump LONGER cannot both hold: the local warp dash caps
-        // at 3s (`ui::WARP_DASH_MAX_CHARGE`), and any interstellar jump under
-        // that would be quicker than crossing a system -- the two drives
-        // invert. So the absolute floor moved to 4s, and what this keeps is
-        // the part of the original intent that survives it: a hop to a
-        // neighbour is a small fraction of the wait to cross the galaxy.
-        let short = interstellar_charge_time(0.2);
-        let far = interstellar_charge_time(1.0);
-        assert!(
-            short < far * 0.35,
-            "a short hop charges {short}s against {far}s for the far edge -- \
-             neighbours are not meaningfully quicker to reach"
-        );
     }
 
     /// And the far edge must not be reachable in one jump from a full tank.

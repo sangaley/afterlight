@@ -277,6 +277,7 @@ fn site_from_env(
         target: GalaxyWarpTarget::BlindPoint(site),
         charge_timer: Timer::from_seconds(0.5, TimerMode::Once),
         fuel_cost: 0.0,
+        until_loaded: false,
     });
 }
 

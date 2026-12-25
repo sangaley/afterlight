@@ -423,4 +423,8 @@ pub struct WarpCharging {
     /// Computed once at charge-start from galaxy-map distance (see
     /// celestial::warp::interstellar_fuel_cost) and deducted on completion.
     pub fuel_cost: f32,
+    /// Lasts until the far end is mostly loaded (celestial::far_end), and
+    /// the timer only shows how far that has got. A jump the story throws
+    /// you into runs its timer and goes.
+    pub until_loaded: bool,
 }

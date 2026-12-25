@@ -118,6 +118,9 @@ pub struct StationAnchor {
 #[derive(Resource, Default)]
 pub struct FactionStations {
     pub live: Option<LiveStation>,
+    /// The starport a charging jump is bound for, built while the drive
+    /// spools; it becomes `live` when you come out there.
+    pub ahead: Option<LiveStation>,
     pub destroyed: Vec<u32>,
     /// Where the loaded system's station is (system, centre, hull reach),
     /// whether or not it has materialised: its guard fleet holds there and
@@ -156,7 +159,11 @@ fn planet_gap() -> f32 {
     *GAP.get_or_init(|| std::env::var("AFTERLIGHT_STATION_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(PLANET_GAP))
 }
 /// How far past the station's own hull you can dock from.
-pub const DOCK_MARGIN: f32 = 3_500.0;
+///
+/// The same as Haven's. It was half that, and a starport rides its planet at
+/// a hundred units a second and more: a dash meant to end in reach of F had
+/// left it before the key was pressed.
+pub const DOCK_MARGIN: f32 = 7_000.0;
 
 /// How far a design reaches from its centre, in world units.
 fn design_extent(faction: AiShipType, key: &'static str) -> f32 {
@@ -185,26 +192,123 @@ fn anchor_point(planet_pos: Vec2, anchor: &StationAnchor) -> Vec2 {
     planet_pos + out * anchor.out + anchor.around
 }
 
+/// A system's starport: whose, where it is this frame, and how big.
+struct Starport {
+    system_id: u32,
+    faction: AiShipType,
+    plan: StationPlan,
+    anchor: StationAnchor,
+    at: Vec2,
+    /// How far the last of it reaches, gun platforms included.
+    ring: f32,
+}
+
+type PlanetsOut<'w, 's> = Query<'w, 's, (Entity, &'static Transform, &'static CelestialBody, &'static StarSystemMember), With<Planet>>;
+
+/// Where `system`'s starport is, if it has one standing and its planets are out.
+fn starport_of(system: &crate::celestial::resources::StarSystemDef, planets: &PlanetsOut, destroyed: &[u32]) -> Option<Starport> {
+    let faction = system.faction?;
+    let plan = station_plan(faction)?;
+    if destroyed.contains(&system.id) {
+        return None;
+    }
+    // The capital: the system's biggest planet.
+    let (planet, planet_tf, body, _) = planets
+        .iter()
+        .filter(|(_, _, _, m)| m.system_id == system.id)
+        .max_by(|a, b| a.2.radius.total_cmp(&b.2.radius))?;
+    // The city's reach, not just the starport's hull: you dock anywhere
+    // alongside it, and its guards and convoys stand off outside it.
+    let city = crate::world::starport_raft::plan(system.id, faction, plan.key);
+    let extent = design_extent(faction, plan.key).max(city.extent);
+    let anchor = StationAnchor {
+        planet,
+        star: system.local_center,
+        out: body.radius + planet_gap() + extent,
+        around: Vec2::ZERO,
+        extent,
+    };
+    let at = anchor_point(planet_tf.translation.truncate(), &anchor);
+    // Platforms sit `extent + their own reach + 2,500` out (`build`).
+    let ring = plan.platform.filter(|_| plan.platforms > 0).map_or(extent, |p| extent + 2.0 * design_extent(faction, p) + 2_500.0);
+    Some(Starport { system_id: system.id, faction, plan, anchor, at, ring })
+}
+
+impl Starport {
+    /// Put it in the world: the starport, its platforms and its city.
+    fn build(
+        &self,
+        commands: &mut Commands,
+        registry: &ModuleRegistry,
+        asset_server: &AssetServer,
+        raft: (Option<&crate::world::raft_art::RaftArt>, Option<&mut crate::world::raft_art::RaftBakes>),
+    ) -> LiveStation {
+        let Starport { system_id, faction, plan, anchor, at, .. } = *self;
+        let member = StarSystemMember { system_id };
+        let core = crate::ai_ship::spawner::spawn_ai_ship_class(faction, Some(plan.key), at, commands, registry, asset_server);
+        commands.entity(core).insert((super::FactionStation, StationCore, anchor, member));
+        let mut parts = Vec::new();
+        if let Some(platform) = plan.platform {
+            let reach = anchor.extent + design_extent(faction, platform) + 2_500.0;
+            for i in 0..plan.platforms {
+                let angle = std::f32::consts::TAU * (i as f32 + 0.5) / plan.platforms as f32;
+                let around = Vec2::from_angle(angle) * reach;
+                let e = crate::ai_ship::spawner::spawn_ai_ship_class(faction, Some(platform), at + around, commands, registry, asset_server);
+                commands.entity(e).insert((
+                    super::FactionStation,
+                    StationPlatform,
+                    StationAnchor { around, extent: design_extent(faction, platform), ..anchor },
+                    StarSystemMember { system_id },
+                ));
+                parts.push(e);
+            }
+        }
+        if let (Some(art), Some(bakes)) = raft {
+            let city = crate::world::starport_raft::plan(system_id, faction, plan.key);
+            let city = crate::world::starport_raft::spawn(commands, system_id, faction, &city, at, anchor, art, bakes);
+            commands.entity(city).insert(StarSystemMember { system_id });
+            parts.push(city);
+        }
+        LiveStation { system_id, core, parts }
+    }
+}
+
+impl LiveStation {
+    fn clear_away(self, commands: &mut Commands) {
+        for e in std::iter::once(self.core).chain(self.parts) {
+            commands.entity(e).try_despawn();
+        }
+    }
+}
+
+/// A starport isn't built ahead closer than this to the ship, past its own
+/// reach: every system shares one set of coordinates, so the far one's could
+/// stand on top of you while you charge.
+const AHEAD_CLEAR: f32 = 30_000.0;
+
 /// Spawn the loaded system's station when you come near its capital, and
-/// clear it away when you leave.
+/// clear it away when you leave. The one a charging jump is bound for is
+/// built during the charge, and the jump comes out beside it.
 #[allow(clippy::too_many_arguments)]
 fn sync_faction_stations(
     mut commands: Commands,
     streaming: Res<SystemStreamingManager>,
     galaxy: Res<GalaxyMap>,
     mut stations: ResMut<FactionStations>,
-    planets: Query<(Entity, &Transform, &CelestialBody, &StarSystemMember), With<Planet>>,
+    planets: PlanetsOut,
     player: Query<&Transform, With<Ship>>,
     alive: Query<&AiShipState>,
     registry: Res<ModuleRegistry>,
     asset_server: Res<AssetServer>,
     // The city round the starport (world::starport_raft).
     raft: (Option<Res<crate::world::raft_art::RaftArt>>, Option<ResMut<crate::world::raft_art::RaftBakes>>),
+    mut preload: Option<ResMut<crate::celestial::resources::WarpPreload>>,
 ) {
     let (raft_art, mut raft_bakes) = raft;
     let Ok(player) = player.single() else { return };
     let player_pos = player.translation.truncate();
-    let system = streaming.loaded_system.and_then(|id| galaxy.systems.iter().find(|s| s.id == id));
+    let def = |id: u32| galaxy.systems.iter().find(|s| s.id == id);
+    let system = streaming.loaded_system.and_then(def);
 
     // Forget a station whose system is gone or which has been destroyed.
     let stale = stations.live.as_ref().and_then(|live| {
@@ -223,97 +327,49 @@ fn sync_faction_stations(
         // A dead station stays as its wreck; one left behind in another
         // system goes with it.
         if wrong_system {
-            for e in std::iter::once(live.core).chain(live.parts) {
-                if let Ok(mut ec) = commands.get_entity(e) {
-                    ec.despawn();
-                }
-            }
+            live.clear_away(&mut commands);
+        }
+    }
+
+    // The one ahead: come out there, it's this system's; called off, or
+    // bound somewhere else, it goes.
+    let bound = preload.as_ref().filter(|p| p.port).and_then(|p| p.incoming());
+    if let Some(ahead) = stations.ahead.take() {
+        if system.is_some_and(|s| s.id == ahead.system_id) {
+            info!("Faction station: at the capital of system {}, built on the way", ahead.system_id);
+            stations.live = Some(ahead);
+        } else if bound == Some(ahead.system_id) {
+            stations.ahead = Some(ahead);
+        } else {
+            ahead.clear_away(&mut commands);
+        }
+    }
+    if let (Some(port), Some(preload)) = (bound.and_then(def).and_then(|d| starport_of(d, &planets, &stations.destroyed)), preload.as_mut()) {
+        // Come out beside it, wherever its world has carried it to by now.
+        let from = preload.arrival.unwrap_or(port.at + Vec2::X);
+        preload.arrival = Some(crate::narrative::course::beside_port(from, port.at, port.anchor.extent));
+        if stations.ahead.is_none() && player_pos.distance(port.at) > port.ring + AHEAD_CLEAR {
+            stations.ahead = Some(port.build(&mut commands, &registry, &asset_server, (raft_art.as_deref(), raft_bakes.as_deref_mut())));
         }
     }
 
     stations.post = None;
-    let Some(system) = system else { return };
-    let Some(faction) = system.faction else { return };
-    let Some(plan) = station_plan(faction) else { return };
-    if stations.destroyed.contains(&system.id) {
-        return;
-    }
-    // The capital: the system's biggest planet.
-    let Some((planet, planet_tf, body, _)) = planets
-        .iter()
-        .filter(|(_, _, _, m)| m.system_id == system.id)
-        .max_by(|a, b| a.2.radius.total_cmp(&b.2.radius))
-    else {
-        return;
-    };
-    let planet_pos = planet_tf.translation.truncate();
-    // The city's reach, not just the starport's hull: you dock anywhere
-    // alongside it, and its guards and convoys stand off outside it.
-    let city = crate::world::starport_raft::plan(system.id, faction, plan.key);
-    let extent = design_extent(faction, plan.key).max(city.extent);
-    let core_anchor = StationAnchor {
-        planet,
-        star: system.local_center,
-        out: body.radius + planet_gap() + extent,
-        around: Vec2::ZERO,
-        extent,
-    };
-    let at = anchor_point(planet_pos, &core_anchor);
-    let dist = player_pos.distance(at);
-    stations.post = Some((system.id, at, extent));
-    // Platforms sit `extent + their own reach + 2,500` out (below).
-    stations.ring = plan.platform.filter(|_| plan.platforms > 0).map_or(extent, |p| extent + 2.0 * design_extent(faction, p) + 2_500.0);
+    let Some(port) = system.and_then(|s| starport_of(s, &planets, &stations.destroyed)) else { return };
+    let dist = player_pos.distance(port.at);
+    stations.post = Some((port.system_id, port.at, port.anchor.extent));
+    stations.ring = port.ring;
 
-    if let Some(live) = &stations.live {
+    if stations.live.is_some() {
         if dist > DESPAWN_RANGE {
-            for &e in std::iter::once(&live.core).chain(live.parts.iter()) {
-                if let Ok(mut ec) = commands.get_entity(e) {
-                    ec.despawn();
-                }
-            }
-            stations.live = None;
+            stations.live.take().unwrap().clear_away(&mut commands);
         }
         return;
     }
     if dist > SPAWN_RANGE {
         return;
     }
-
-    let core = crate::ai_ship::spawner::spawn_ai_ship_class(
-        faction, Some(plan.key), at, &mut commands, &registry, &asset_server,
-    );
-    commands.entity(core).insert((
-        super::FactionStation,
-        StationCore,
-        core_anchor,
-        StarSystemMember { system_id: system.id },
-    ));
-    let mut parts = Vec::new();
-    if let Some(platform) = plan.platform {
-        let reach = extent + design_extent(faction, platform) + 2_500.0;
-        for i in 0..plan.platforms {
-            let angle = std::f32::consts::TAU * (i as f32 + 0.5) / plan.platforms as f32;
-            let around = Vec2::from_angle(angle) * reach;
-            let anchor = StationAnchor { around, extent: design_extent(faction, platform), ..core_anchor };
-            let e = crate::ai_ship::spawner::spawn_ai_ship_class(
-                faction, Some(platform), at + around, &mut commands, &registry, &asset_server,
-            );
-            commands.entity(e).insert((
-                super::FactionStation,
-                StationPlatform,
-                anchor,
-                StarSystemMember { system_id: system.id },
-            ));
-            parts.push(e);
-        }
-    }
-    if let (Some(art), Some(bakes)) = (raft_art.as_deref(), raft_bakes.as_deref_mut()) {
-        let city = crate::world::starport_raft::spawn(&mut commands, system.id, faction, &city, at, core_anchor, art, bakes);
-        commands.entity(city).insert(StarSystemMember { system_id: system.id });
-        parts.push(city);
-    }
-    info!("Faction station: {} {} at the capital of system {}", faction_display_name(faction), plan.name, system.id);
-    stations.live = Some(LiveStation { system_id: system.id, core, parts });
+    info!("Faction station: {} {} at the capital of system {}", faction_display_name(port.faction), port.plan.name, port.system_id);
+    stations.live = Some(port.build(&mut commands, &registry, &asset_server, (raft_art.as_deref(), raft_bakes.as_deref_mut())));
 }
 
 /// Ride the planet. Runs after everything that moves ships, so nothing a
@@ -697,6 +753,22 @@ fn station_changes_hands(
     }
 }
 
+/// A save loaded at a berth is there before its station is: the window called
+/// every such port Haven. Put its own name on it once it's known.
+fn name_the_free_port(
+    mut market: ResMut<MarketEvents>,
+    player: Query<&Transform, With<Ship>>,
+    stations: Res<crate::world::home_base::SystemStations>,
+) {
+    let Some(at) = player.single().ok().and_then(|t| stations.nearest_index(t.translation.truncate())) else { return };
+    let name = crate::world::home_base::station_display_name(at);
+    if market.dock_terms.as_ref().is_some_and(|t| t.faction.is_none() && t.name != name) {
+        if let Some(terms) = market.dock_terms.as_mut() {
+            terms.name = name;
+        }
+    }
+}
+
 /// Docked at an ownerless station: free-port prices (after the opening grace).
 fn free_port_docking(
     mut market: ResMut<MarketEvents>,
@@ -874,7 +946,8 @@ impl Plugin for FactionStationPlugin {
             .add_systems(OnEnter(GameState::Exploring), (release_at_berth, clear_dock_terms).chain())
             .add_systems(Update, station_changes_hands)
             .add_systems(OnEnter(GameState::Docked), free_port_docking)
-            .add_systems(OnEnter(GameState::StationDocked), free_port_docking);
+            .add_systems(OnEnter(GameState::StationDocked), free_port_docking)
+            .add_systems(Update, name_the_free_port.run_if(in_state(GameState::StationDocked)));
     }
 }
 

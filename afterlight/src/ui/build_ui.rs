@@ -44,7 +44,10 @@ pub const COLOR_COMPONENT_LIFE: Color = Color::srgb(0.35, 0.85, 0.55);
 // ============================================================================
 
 #[derive(Component)]
-pub(crate) struct BuildGridLine;
+pub(crate) struct BuildGridLine {
+    vertical: bool,
+    heavy: bool,
+}
 
 #[derive(Component)]
 pub(crate) struct ModuleBuildOutline;
@@ -494,58 +497,89 @@ pub fn update_delete_highlight(
 // GRID LINES OVERLAY
 // ============================================================================
 
-pub fn spawn_build_grid_lines(
+/// Cells of grid kept clear of the ship on every side: room to build into.
+const GRID_ROOM: i32 = 8;
+
+/// The grid's lines, by whether they are vertical and how heavy: every fifth
+/// is, counted from the middle of the ship.
+pub(crate) fn grid_lines(lo: IVec2, hi: IVec2) -> Vec<(bool, i32, bool)> {
+    let across = (lo.x..=hi.x + 1).map(|x| (true, x, x.rem_euclid(5) == 0));
+    let down = (lo.y..=hi.y + 1).map(|y| (false, y, y.rem_euclid(5) == 0));
+    across.chain(down).collect()
+}
+
+/// The builder's grid: round the whole ship, growing as it does, its lines
+/// the same width on screen however far in or out the view is. (It was 21
+/// cells square whatever the ship, in lines one unit thin, which at any
+/// zoom a real ship needs was nothing at all.)
+///
+/// Parented to the ship: drawn at ship-LOCAL coordinates like its tiles, so
+/// it lies as the ship does wherever that is.
+pub fn draw_build_grid(
     mut commands: Commands,
-    ship_query: Query<Entity, With<Ship>>,
+    build: Res<State<BuildState>>,
+    ship: Query<(Entity, &Children), With<Ship>>,
+    blocks: Query<&Transform, (Or<(With<Module>, With<HullSegment>)>, Without<BuildGridLine>)>,
+    camera: Query<&Projection, With<crate::camera::MainCamera>>,
+    mut lines: Query<(Entity, &BuildGridLine, &mut Sprite)>,
+    mut drawn: Local<Option<(IVec2, IVec2)>>,
 ) {
-    let Ok(ship) = ship_query.single() else { return };
-
-    let grid_size = 66.0_f32;
-    let extent = 10; // 10 cells in each direction
-    let line_color = Color::srgba(0.3, 0.4, 0.5, 0.15);
-
-    // Parented to the ship — these lines are drawn at ship-LOCAL coordinates
-    // (matching hull/module tiles, which are also ship children), so they
-    // inherit the ship's actual position and rotation instead of sitting
-    // fixed at world origin. Previously world-space-absolute, so the grid
-    // only lined up with the ship when it happened to be sitting exactly at
-    // (0,0) with zero rotation — never true once you've actually flown
-    // anywhere before opening the builder.
-
-    // Vertical lines
-    for x in -extent..=extent {
-        commands.spawn((
-            (Sprite {
-                    color: line_color,
-                    custom_size: Some(Vec2::new(1.0, grid_size * (extent * 2 + 1) as f32)),
-                    ..default()
-                }, Transform::from_xyz(
-                    x as f32 * grid_size - grid_size * 0.5,
-                    -33.0,
-                    0.05,
-                )),
-            BuildGridLine,
-            ChildOf(ship),
-        ));
+    if *build.get() == BuildState::Inactive {
+        *drawn = None;
+        return;
     }
-
-    // Horizontal lines
-    for y in -extent..=extent {
+    let Ok((ship, children)) = ship.single() else { return };
+    let (mut lo, mut hi) = (IVec2::ZERO, IVec2::ZERO);
+    for block in children.iter().filter_map(|c| blocks.get(c).ok()) {
+        let cell = crate::building::local_to_grid(block.translation.truncate());
+        lo = lo.min(cell);
+        hi = hi.max(cell);
+    }
+    let want = (lo - GRID_ROOM, hi + GRID_ROOM);
+    let scale = camera.iter().next().map_or(1.0, |p| if let Projection::Orthographic(o) = p { o.scale } else { 1.0 });
+    let width = |heavy: bool| scale * if heavy { 1.6 } else { 1.0 };
+    if *drawn == Some(want) && !lines.is_empty() {
+        for (_, line, mut sprite) in &mut lines {
+            let mut size = sprite.custom_size.unwrap_or_default();
+            let now = if line.vertical { &mut size.x } else { &mut size.y };
+            if (*now - width(line.heavy)).abs() > 0.02 * scale {
+                *now = width(line.heavy);
+                sprite.custom_size = Some(size);
+            }
+        }
+        return;
+    }
+    *drawn = Some(want);
+    for (e, ..) in &lines {
+        commands.entity(e).despawn();
+    }
+    let (lo, hi) = want;
+    let half = crate::building::GRID_SIZE * 0.5;
+    let from = crate::building::grid_to_local(lo) - half;
+    let to = crate::building::grid_to_local(hi) + half;
+    let middle = (from + to) / 2.0;
+    for (vertical, n, heavy) in grid_lines(lo, hi) {
+        let edge = crate::building::grid_to_local(IVec2::splat(n)) - half;
+        let (size, at) = if vertical {
+            (Vec2::new(width(heavy), to.y - from.y), Vec2::new(edge.x, middle.y))
+        } else {
+            (Vec2::new(to.x - from.x, width(heavy)), Vec2::new(middle.x, edge.y))
+        };
         commands.spawn((
-            (Sprite {
-                    color: line_color,
-                    custom_size: Some(Vec2::new(grid_size * (extent * 2 + 1) as f32, 1.0)),
-                    ..default()
-                }, Transform::from_xyz(
-                    0.0,
-                    y as f32 * grid_size - 33.0 - grid_size * 0.5,
-                    0.05,
-                )),
-            BuildGridLine,
+            Sprite {
+                color: Color::srgba(0.45, 0.62, 0.85, if heavy { 0.42 } else { 0.20 }),
+                custom_size: Some(size),
+                ..default()
+            },
+            Transform::from_translation(at.extend(GRID_Z)),
+            BuildGridLine { vertical, heavy },
             ChildOf(ship),
         ));
     }
 }
+
+/// Over the plating, faintly, under the ghost of what's being placed.
+const GRID_Z: f32 = 0.55;
 
 pub fn despawn_build_grid_lines(
     mut commands: Commands,
@@ -907,6 +941,10 @@ pub fn spawn_build_panel(
                     ),
                     BuildHintText,
                 ));
+                // And the way out, for whoever doesn't know the key.
+                hints.spawn(Node { margin: UiRect::top(Val::Px(6.0)), ..super::station_menu::button_row() }).with_children(|b| {
+                    super::station_menu::key_button(b, "Done building", "B", KeyCode::KeyB, Sheet::PICKED);
+                });
             });
 
             // === TOP ROW: Category tabs ===

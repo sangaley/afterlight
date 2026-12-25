@@ -10,6 +10,8 @@ pub mod map;
 pub mod callouts;
 pub mod nebula;
 pub mod loading;
+pub mod station_menu;
+pub mod time_skip;
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,7 +26,7 @@ pub struct UiPlugin;
 
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(loading::LoadingPlugin);
+        app.add_plugins((loading::LoadingPlugin, station_menu::StationMenuPlugin, time_skip::TimeSkipPlugin));
         app
             .init_resource::<pressure_overlay::FlowTrails>()
             .init_resource::<PrePauseState>()
@@ -74,8 +76,7 @@ impl Plugin for UiPlugin {
             .add_systems(OnExit(GameState::Paused), menu_buttons::close_settings_on_exit)
             // HUD toolbar: synthesize the key while a button is held (PreUpdate
             // after InputSystems, like the gamepad bridge); recolor on hover.
-            .add_systems(PreUpdate, hud_action_button_press.after(InputSystems).run_if(
-                in_state(GameState::Exploring).or_else(in_state(GameState::StationDocked))))
+            .add_systems(PreUpdate, hud_action_button_press.after(InputSystems).after(bevy::ui::UiSystems::Focus))
             .add_systems(Update, (
                 hud_action_button_hover,
                 toggle_flight_toolbar_visibility,
@@ -301,8 +302,8 @@ impl Plugin for UiPlugin {
             .add_systems(OnExit(BuildState::Deleting), build_ui::despawn_delete_highlight)
             // Build UI: info panel (spawn when entering build mode, despawn when leaving)
             .add_systems(OnExit(BuildState::Inactive), (
+                close_station_panels,
                 build_ui::spawn_build_panel,
-                build_ui::spawn_build_grid_lines,
                 build_ui::spawn_module_outlines,
                 build_ui::spawn_power_indicators,
             ))
@@ -319,7 +320,7 @@ impl Plugin for UiPlugin {
             // and the balance marker were all still sitting beside the station
             // afterwards.
             .add_systems(OnExit(GameState::StationDocked), (leave_build_mode, close_station_panels))
-            .add_systems(Update, hide_hud_while_building)
+            .add_systems(Update, (hide_hud_while_building, build_ui::draw_build_grid.run_if(in_state(GameState::StationDocked))))
             // Build UI: update systems
             .add_systems(
                 Update,
@@ -418,7 +419,7 @@ const fn act_mod(label: &'static str, key_disp: &'static str, key: KeyCode,
 /// stay keyboard-only, because a button cannot express "hold".
 fn toolbar_actions(game: &GameState, build: &BuildState) -> &'static [ToolbarAction] {
     use KeyCode as K;
-    const FLYING: [ToolbarAction; 15] = [
+    const FLYING: [ToolbarAction; 16] = [
         act("Map", "M", K::KeyM),
         act("Lead", ",", K::Comma),
         act("Course", "/", K::Slash),
@@ -434,18 +435,7 @@ fn toolbar_actions(game: &GameState, build: &BuildState) -> &'static [ToolbarAct
         act("Dock", "F", K::KeyF),
         act("Tow", "Y", K::KeyY),
         act("Diplomacy", "X", K::KeyX),
-    ];
-    // Crew belongs here as much as Hire does: the tutorial's second-to-last
-    // step tells the player to manage crew while docked, and until this button
-    // existed there was nothing on screen to press and the C key did nothing
-    // in this state either — a dead end one step before the payoff line.
-    const DOCKED: [ToolbarAction; 6] = [
-        act("Build", "B", K::KeyB),
-        act("Shop", "U", K::KeyU),
-        act("Jobs", "J", K::KeyJ),
-        act("Crew", "C", K::KeyC),
-        act("Hire", "H", K::KeyH),
-        act("Launch", "Enter", K::Enter),
+        act("Speed", "]", K::BracketRight),
     ];
     const PLACING: [ToolbarAction; 8] = [
         act("Category", "Tab", K::Tab),
@@ -469,12 +459,11 @@ fn toolbar_actions(game: &GameState, build: &BuildState) -> &'static [ToolbarAct
 
     match (game, build) {
         (GameState::Exploring, _) => &FLYING,
-        (GameState::StationDocked, BuildState::Inactive) => &DOCKED,
         (GameState::StationDocked, BuildState::Placing) => &PLACING,
         (GameState::StationDocked, BuildState::Deleting) => &DELETING,
         (GameState::StationDocked, BuildState::PlacingComponent)
         | (GameState::StationDocked, BuildState::CustomizingPiece) => &COMPONENT,
-        (GameState::StationDocked, _) => &DOCKED,
+        // At a berth the station's own menu has them (ui::station_menu).
         _ => &[],
     }
 }
@@ -1101,7 +1090,7 @@ fn toggle_flight_toolbar_visibility(
     if !state.is_changed() {
         return;
     }
-    let show = matches!(*state.get(), GameState::Exploring | GameState::StationDocked);
+    let show = *state.get() == GameState::Exploring;
     for mut node in panels.iter_mut() {
         node.display = if show { Display::Flex } else { Display::None };
     }
@@ -2943,6 +2932,7 @@ fn execute_warp_dash(
     mut fuel_state: ResMut<FuelState>,
     mut pending: ResMut<PendingWarpTarget>,
     docking: Option<Res<crate::world::docking::Docking>>,
+    ports: Option<Res<crate::diplomacy::stations::FactionStations>>,
     mut notifications: MessageWriter<ShowNotification>,
 ) {
     let Ok((entity, mut transform, mut velocity, charging, ship_collider)) = ship_query.single_mut() else { return };
@@ -2970,7 +2960,12 @@ fn execute_warp_dash(
         })
         .collect();
     let ship_radius = ship_collider.map(|c| c.bound_center.length() + c.bound_radius).unwrap_or(1000.0);
-    let arrival = dash_arrival_clear_of_bodies(charging.target_pos, ship_radius, &immovable);
+    let port = ports.and_then(|p| p.post).map(|(_, at, extent)| (at, extent));
+    let target = crate::narrative::course::landing(charging.target_pos, port);
+    let arrival = dash_arrival_clear_of_bodies(target, ship_radius, &immovable);
+    if let Some((at, extent)) = port {
+        info!("DASH out {:.0} past the starport's reach", arrival.distance(at) - extent);
+    }
 
     // Both ends of a dash are inside the same loaded system, so unlike an
     // interstellar jump the departure flash is genuinely visible -- it marks
@@ -4240,12 +4235,8 @@ fn spawn_docking_menu(
     market: Res<MarketEvents>,
     stations: Res<crate::world::home_base::SystemStations>,
     galaxy: Res<crate::celestial::resources::GalaxyMap>,
-    state: Res<State<GameState>>,
 ) {
     let crew_count = crew_query.iter().count();
-    // Escape leaves a settlement berth, but at a station it only closes this
-    // menu (handle_menu_input) -- the hint has to say which.
-    let escape_hint = if *state.get() == GameState::StationDocked { "Esc  close" } else { "Esc  undock" };
     let station_idx = market.dock_port.or_else(|| ship_query.single().ok()
         .and_then(|t| stations.nearest_index(t.translation.truncate())))
         .unwrap_or(0);
@@ -4391,13 +4382,14 @@ fn spawn_docking_menu(
                             Node { padding: UiRect::axes(Val::Px(16.0), Val::Px(7.0)), border: UiRect::bottom(Val::Px(2.0)), ..default() },
                             BackgroundColor(Color::NONE),
                             BorderColor::all(Color::NONE),
+                            Interaction::default(),
                             DockTabButton(tab),
                         )).with_children(|b| {
                             b.spawn((Text::new(tab.label().to_uppercase()), TextFont { font_size: FontSize::Px(theme::ThemeFonts::CAPTION), ..default() }, TextColor(theme::ThemeColors::TEXT_SECONDARY)));
                         });
                     }
                     bar.spawn((Node { margin: UiRect::left(Val::Auto), padding: UiRect::bottom(Val::Px(8.0)), ..default() }, ))
-                        .with_children(|hint| { hint.spawn(caption("Q / E  switch tab".into())); });
+                        .with_children(|hint| { hint.spawn(caption("Q / E".into())); });
                 });
             }
 
@@ -4440,6 +4432,7 @@ fn spawn_docking_menu(
                                 },
                                 BackgroundColor(Color::NONE),
                                 BorderColor { left: Color::NONE, top: theme::Sheet::RULE, ..BorderColor::all(Color::NONE) },
+                                Interaction::default(),
                                 DockingRowCard(i),
                             )).with_children(|card| {
                                 card.spawn((
@@ -4512,6 +4505,8 @@ fn spawn_docking_menu(
             // Keys.
             window.spawn((
                 Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(6.0),
                     padding: UiRect::axes(Val::Px(16.0), Val::Px(8.0)),
                     border: UiRect::top(Val::Px(1.0)),
                     ..default()
@@ -4519,8 +4514,9 @@ fn spawn_docking_menu(
                 BackgroundColor(Color::NONE),
                 BorderColor::all(theme::Sheet::RULE),
             )).with_children(|footer| {
+                footer.spawn((station_menu::button_row(), station_menu::DockFooterButtons));
                 footer.spawn((
-                    Text::new(format!("Up/Down  select    Left/Right  cargo choice    Enter  buy    {escape_hint}")),
+                    Text::new(""),
                     TextFont { font_size: FontSize::Px(theme::ThemeFonts::TINY), ..default() },
                     TextColor(theme::Sheet::LABEL),
                     DockFooterHint,
@@ -5656,7 +5652,7 @@ mod one_warp_key_tests {
 #[cfg(test)]
 mod warp_pacing_tests {
     use super::*;
-    use crate::celestial::warp::interstellar_charge_time;
+    use crate::celestial::far_end::{CHARGE_S, LONGEST_S};
 
     /// Representative in-system distances at the scale systems actually have
     /// (see `celestial::galaxy`): a planet from the spawn, the star, and a
@@ -5671,7 +5667,7 @@ mod warp_pacing_tests {
     /// retuned in opposite directions at least once.
     #[test]
     fn crossing_a_system_is_quicker_than_leaving_one() {
-        let shortest_jump = interstellar_charge_time(0.0);
+        let shortest_jump = CHARGE_S;
         for distance in [TO_PLANET, TO_STAR, TO_FAR_STATION] {
             let local = warp_dash_charge_time(distance);
             assert!(
@@ -5695,14 +5691,11 @@ mod warp_pacing_tests {
     /// than crossing a room.
     #[test]
     fn leaving_the_system_is_a_decision() {
-        let near = interstellar_charge_time(0.0);
-        let far = interstellar_charge_time(1.0);
-        assert!(near >= 3.0, "the shortest jump between stars charges for only {near}s");
-        assert!(far >= 12.0, "a jump to the far edge of the galaxy charges for only {far}s");
-        assert!(far <= 30.0, "{far}s is a loading screen, which is what 6-60s was");
+        assert!(CHARGE_S >= 3.0, "the shortest jump between stars charges for only {CHARGE_S}s");
+        assert!(LONGEST_S <= 30.0, "a jump may be kept waiting {LONGEST_S}s, which is what 6-60s was");
     }
 
-    /// Both drives must cost more for more distance, or the cheapest route is
+    /// A dash must cost more for more distance, or the cheapest route is
     /// to pick the furthest target. Never LESS -- the local dash flattens at
     /// `WARP_DASH_MAX_CHARGE` rather than continuing to climb, so the top end
     /// is checked for non-decreasing rather than strictly increasing.
@@ -5710,8 +5703,6 @@ mod warp_pacing_tests {
     fn further_never_costs_less() {
         assert!(warp_dash_charge_time(TO_PLANET) < warp_dash_charge_time(TO_STAR));
         assert!(warp_dash_charge_time(TO_STAR) <= warp_dash_charge_time(TO_FAR_STATION));
-        assert!(interstellar_charge_time(0.0) < interstellar_charge_time(0.5));
-        assert!(interstellar_charge_time(0.5) < interstellar_charge_time(1.0));
     }
 
     /// The cap is what keeps the two drives from inverting, so it has to stay
@@ -5719,9 +5710,9 @@ mod warp_pacing_tests {
     #[test]
     fn the_local_cap_stays_under_an_interstellar_jump() {
         assert!(
-            WARP_DASH_MAX_CHARGE < interstellar_charge_time(0.0),
+            WARP_DASH_MAX_CHARGE < CHARGE_S,
             "local dashes cap at {WARP_DASH_MAX_CHARGE}s, at or above the {}s shortest jump",
-            interstellar_charge_time(0.0)
+            CHARGE_S
         );
         // Even an absurd distance stays bounded.
         assert!(warp_dash_charge_time(50_000_000.0) <= WARP_DASH_MAX_CHARGE);

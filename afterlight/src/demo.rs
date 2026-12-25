@@ -59,6 +59,7 @@ use crate::combat::targeting::fire_groups::FireGroupState;
 //   AFTERLIGHT_SHOTS_AFTER=<secs> — with AFTERLIGHT_SHOTS, don't start capturing
 //                          until that many real seconds after launch.
 //   AFTERLIGHT_KEYS=<script> — tap keys at set times, e.g. "3:KeyM,5:F7,8:Escape".
+//                          "9:Click@640x360" clicks the button at that point.
 //                          "6:Minus~3" HOLDS a key for 3s instead -- needed
 //                          for anything read with `pressed` rather than
 //                          `just_pressed`, like camera zoom.
@@ -1543,9 +1544,15 @@ struct ScriptedKeys {
 enum ScriptButton {
     Key(KeyCode),
     Mouse(MouseButton),
+    /// A click on whatever button is at this point of the view: "Click@640x360".
+    Click(i32, i32),
 }
 
 fn parse_button(name: &str) -> Option<ScriptButton> {
+    if let Some(at) = name.trim().strip_prefix("Click@") {
+        let (x, y) = at.split_once('x')?;
+        return Some(ScriptButton::Click(x.parse().ok()?, y.parse().ok()?));
+    }
     match name.trim() {
         "MouseLeft" => Some(ScriptButton::Mouse(MouseButton::Left)),
         "MouseRight" => Some(ScriptButton::Mouse(MouseButton::Right)),
@@ -1603,6 +1610,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
         "PageDown" => KeyCode::PageDown,
         "ControlLeft" => KeyCode::ControlLeft,
         "Backslash" => KeyCode::Backslash,
+        "Backquote" => KeyCode::Backquote,
         _ => return None,
     })
 }
@@ -1638,6 +1646,7 @@ fn play_scripted_keys(
     mut keyboard: ResMut<ButtonInput<KeyCode>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut script: ResMut<ScriptedKeys>,
+    mut click: ResMut<ScriptedClick>,
 ) {
     let now = time.elapsed_secs();
     let mut set = |b: ScriptButton, down: bool| match (b, down) {
@@ -1645,6 +1654,8 @@ fn play_scripted_keys(
         (ScriptButton::Key(k), false) => keyboard.release(k),
         (ScriptButton::Mouse(m), true) => mouse.press(m),
         (ScriptButton::Mouse(m), false) => mouse.release(m),
+        (ScriptButton::Click(x, y), true) => click.0 = Some(Vec2::new(x as f32, y as f32)),
+        (ScriptButton::Click(..), false) => {}
     };
     // Release what is due; keep pressing what is still being held, since
     // ButtonInput forgets nothing on its own but other systems may release.
@@ -1665,6 +1676,36 @@ fn play_scripted_keys(
         // A tap's release time is "now", so it lets go on the next frame.
         script.held.push((key, now + hold));
         script.next += 1;
+    }
+}
+
+/// Where the script clicks this frame. Bevy's own hit test follows a window's
+/// cursor, and an offscreen run has neither.
+#[derive(Resource, Default)]
+struct ScriptedClick(Option<Vec2>);
+
+/// Presses the topmost clickable thing at the point, for one frame.
+fn land_scripted_click(
+    mut click: ResMut<ScriptedClick>,
+    mut nodes: Query<(Entity, &ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility, &mut Interaction, &bevy::ui::ComputedStackIndex)>,
+    texts: Query<&Text>,
+    children: Query<&Children>,
+    mut pressed: Local<Option<Entity>>,
+) {
+    if let Some((_, _, _, _, mut i, _)) = pressed.take().and_then(|e| nodes.get_mut(e).ok()) {
+        *i = Interaction::None;
+    }
+    let Some(at) = click.0.take() else { return };
+    let hit = nodes
+        .iter()
+        .filter(|(_, node, tf, seen, ..)| seen.get() && node.normalize_point(**tf, at).is_some_and(|n| n.x.abs() <= 0.5 && n.y.abs() <= 0.5))
+        .max_by_key(|(.., stack)| stack.0)
+        .map(|(e, ..)| e);
+    let words = hit.map(|e| children.iter_descendants(e).filter_map(|c| texts.get(c).ok()).map(|t| t.0.clone()).collect::<Vec<_>>().join(" | "));
+    info!("CLICK at {at}: {}", words.unwrap_or_else(|| "nothing there".into()));
+    if let Some((e, _, _, _, mut i, _)) = hit.and_then(|e| nodes.get_mut(e).ok()) {
+        *i = Interaction::Pressed;
+        *pressed = Some(e);
     }
 }
 
@@ -1967,6 +2008,12 @@ impl Plugin for CapturePlugin {
                 play_scripted_keys
                     .after(bevy::input::InputSystems)
                     .before(crate::resources::refresh_interact_press),
+            );
+            // After Bevy's own hit test, which would undo it, and before
+            // anything that reads what's pressed.
+            app.init_resource::<ScriptedClick>().add_systems(
+                PreUpdate,
+                land_scripted_click.after(play_scripted_keys).in_set(bevy::ui::UiSystems::Focus).after(bevy::ui::ui_focus_system),
             );
         }
         if std::env::var("AFTERLIGHT_OFFSCREEN").ok().as_deref() == Some("1") {

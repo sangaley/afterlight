@@ -31,7 +31,7 @@ use crate::celestial::resources::{
 };
 use crate::celestial::territory::{border_factions, BorderWar};
 use crate::celestial::warp::{
-    interstellar_charge_time, interstellar_fuel_cost, INTERSTELLAR_BASE_FUEL, INTERSTELLAR_MAX_EXTRA_FUEL,
+    interstellar_fuel_cost, INTERSTELLAR_BASE_FUEL, INTERSTELLAR_MAX_EXTRA_FUEL,
 };
 use crate::components::Ship;
 use crate::diplomacy::FactionStanding;
@@ -1249,9 +1249,8 @@ fn jump_reach(fuel: f32) -> Option<f32> {
     (t < 1.0).then_some(t * GALAXY_RADIUS)
 }
 
-fn jump_price(from: Vec2, to: Vec2) -> (f32, f32) {
-    let t = from.distance(to) / GALAXY_RADIUS;
-    (interstellar_fuel_cost(t), interstellar_charge_time(t))
+fn jump_price(from: Vec2, to: Vec2) -> f32 {
+    interstellar_fuel_cost(from.distance(to) / GALAXY_RADIUS)
 }
 
 fn system_tip(scene: &Scene, sys: &SceneSystem) -> Vec<String> {
@@ -1263,8 +1262,8 @@ fn system_tip(scene: &Scene, sys: &SceneSystem) -> Vec<String> {
     if sys.here {
         tip.push("You are here".to_string());
     } else {
-        let (fuel, charge) = jump_price(scene.here.galaxy, sys.galaxy);
-        tip.push(format!("Jump: {fuel:.0} fuel, {charge:.0} s"));
+        let fuel = jump_price(scene.here.galaxy, sys.galaxy);
+        tip.push(format!("Jump: {fuel:.0} fuel"));
     }
     tip
 }
@@ -1943,9 +1942,9 @@ fn chip(p: &mut ChildSpawnerCommands, words: &str, on: Option<bool>, button: Map
 fn target_fuel_cost(scene: &Scene, pick: MapPick) -> f32 {
     match pick.warp_target(scene) {
         (_, Some(GalaxyWarpTarget::System(id))) => {
-            scene.system(id).map_or(0.0, |s| jump_price(scene.here.galaxy, s.galaxy).0)
+            scene.system(id).map_or(0.0, |s| jump_price(scene.here.galaxy, s.galaxy))
         }
-        (_, Some(GalaxyWarpTarget::BlindPoint(pos))) => jump_price(scene.here.galaxy, pos).0,
+        (_, Some(GalaxyWarpTarget::BlindPoint(pos))) => jump_price(scene.here.galaxy, pos),
         (Some(world), None) => {
             let dist = scene.you_world.distance(world);
             warp_dash_fuel_cost((dist - warp_dash_arrival_buffer(dist)).max(0.0))
@@ -2108,7 +2107,7 @@ fn list_row(p: &mut ChildSpawnerCommands, swatch: Color, name: &str, right: &str
 }
 
 fn jump_block(p: &mut ChildSpawnerCommands, scene: &Scene, to: Vec2) {
-    let (fuel, charge) = jump_price(scene.here.galaxy, to);
+    let fuel = jump_price(scene.here.galaxy, to);
     section(p, "Jump");
     if scene.here.galaxy.distance(to) > scene.drive_reach {
         fact(p, "Drive", "Out of reach", C::ACCENT_RED);
@@ -2121,7 +2120,6 @@ fn jump_block(p: &mut ChildSpawnerCommands, scene: &Scene, to: Vec2) {
     }
     let afford = scene.fuel >= fuel;
     fact(p, "Fuel", format!("{:.0} of {:.0}", fuel, scene.fuel), if afford { C::TEXT_PRIMARY } else { C::ACCENT_RED });
-    fact(p, "Charge", format!("{charge:.0} s"), C::TEXT_PRIMARY);
     fact(p, "Left after", format!("{:.0}", (scene.fuel - fuel).max(0.0)), C::TEXT_PRIMARY);
     if fuel * 2.0 <= scene.fuel {
         fact(p, "Can get back", "Yes", C::TEXT_PRIMARY);
@@ -2195,7 +2193,7 @@ fn panel_home(p: &mut ChildSpawnerCommands, scene: &Scene) {
         section(p, "Nearest known systems");
     }
     for sys in known.iter().take(7) {
-        let fuel = jump_price(scene.here.galaxy, sys.galaxy).0;
+        let fuel = jump_price(scene.here.galaxy, sys.galaxy);
         let color = if sys.hostile { HOSTILE_TEXT } else { C::TEXT_PRIMARY };
         list_row(p, sys.color, &sys.name, &format!("{fuel:.0} fuel"), color, MapButton::Pick(MapPick::System(sys.id)));
     }

@@ -1078,7 +1078,7 @@ pub fn station_docking(
         };
         notifications.write(ShowNotification {
             message: format!(
-                "Docked at {} - {resupplied} resupplied. B: build | U: shop | J: jobs | Enter: launch",
+                "Docked at {} - {resupplied} resupplied.",
                 site.name
             ),
             notification_type: NotificationType::Success,

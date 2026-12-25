@@ -7,6 +7,7 @@ pub mod stars;
 pub mod black_holes;
 pub mod spawning;
 pub mod warp;
+pub mod far_end;
 pub mod poi;
 pub mod galaxy;
 pub mod territory;
@@ -95,6 +96,7 @@ impl Plugin for CelestialPlugin {
             .add_systems(Update, (
                 warp::warp_input_system,
                 warp::preload_warp_destination.after(warp::warp_input_system).before(warp::execute_warp_jump),
+                far_end::watch_far_end.after(warp::preload_warp_destination).before(warp::execute_warp_jump),
                 warp::execute_warp_jump.after(warp::warp_input_system),
                 warp::on_warp_complete.after(warp::execute_warp_jump),
                 poi::mining_system,

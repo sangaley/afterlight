@@ -188,6 +188,12 @@ pub struct WarpPreload {
     pub warmed: bool,
     /// The charge finished: the jump will take it.
     pub jumping: bool,
+    /// You're bound for its starport (narrative::course): the starport is
+    /// built ahead too, and `arrival` is kept beside it
+    /// (diplomacy::stations).
+    pub port: bool,
+    /// How its loading is getting on: what the charge waits for.
+    pub far: super::far_end::FarEnd,
 }
 
 impl WarpPreload {

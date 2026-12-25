@@ -1,7 +1,11 @@
 use bevy::prelude::*;
 use rand::Rng;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use super::eva_route::{go_along, plan_route};
+use super::navigation::{find_suited_path, NavGrid};
+use super::walking::CREW_Z;
+use crate::building::{grid_to_local, local_to_grid, GRID_SIZE};
 use crate::components::*;
 use crate::events::*;
 use crate::resources::*;
@@ -10,11 +14,13 @@ use crate::ai_ship::components::AiShipWreck;
 // ============================================================================
 // EVA SALVAGE — Cosmoteer-style crew looting.
 // F near a wreck dispatches a detail of idle crew. Each crew member
-// CLAIMS A SPECIFIC BLOCK on the hulk (farthest from the core first, so
-// the wreck peels outside-in), flies to it around the hull rather than
-// through it, spends a moment prying it loose — the block is physically
-// removed, chunks fly — then ferries the haul home. Trip after trip
-// until the wreck's loot is stripped or they're recalled (F again).
+// runs to the nearest airlock, CLAIMS A SPECIFIC BLOCK on the hulk (the
+// nearest one with open space beside it, so the wreck is eaten from the
+// ship's side in), flies to it around the hulls as they really are
+// (crew::eva_route), spends a moment prying it loose — the block is
+// physically removed, chunks fly — then ferries the haul back to the lock.
+// Trip after trip until the wreck's loot is stripped or they're recalled
+// (F again), when they come in by the lock and walk back to their posts.
 // Loot only banks when a crew member makes it back aboard; a death
 // mid-ferry loses the carried haul, and wreck explosions (death
 // rattles, hot-wreck cook-offs) hurt crew working the hulk.
@@ -49,21 +55,34 @@ const BREAK_RANGE: f32 = ORDER_RANGE + 1500.0;
 const TELEPORT_RANGE: f32 = BREAK_RANGE + 2000.0;
 const EVA_SPEED: f32 = 130.0;
 const GRAB_SECONDS: f32 = 1.2;
-const ARRIVE_WRECK: f32 = 16.0;
-const ARRIVE_SHIP: f32 = 60.0;
-/// Final-approach standoff: crew aim just outside their block, then hop in.
-const APPROACH_DIST: f32 = 45.0;
+/// How fast they go for the lock, inside: the run of someone called out.
+const RUN_SPEED: f32 = 125.0;
+/// Ways worked out in one frame, at most: a whole detail setting out at once
+/// waits its turn over a few frames.
+const ROUTES_A_FRAME: usize = 3;
+/// The ship moving this far under someone coming home has them think again.
+const REPLAN_DRIFT: f32 = 300.0;
+/// Blocks this near one somebody else is on are left for later, if there are
+/// others about as near: elbow room.
+const ELBOW: f32 = 130.0;
+const ELBOW_WORTH: f32 = 200.0;
 /// Blast radius/scale for wreck explosions hitting EVA crew. Suits soak
 /// half the blast — a final-boom at point blank hurts badly but is
 /// survivable for a healthy crew member.
 const BLAST_RADIUS: f32 = 90.0;
 const BLAST_SCALE: f32 = 0.5;
 
+/// Height over the ship's own, outside: above its hull.
+const EVA_Z: f32 = CREW_Z + 1.0;
+
 const EVA_TINT: Color = Color::srgb(0.75, 0.85, 1.0);
 /// Slightly amber while hauling a block home — reads as "carrying".
 const CARRY_TINT: Color = Color::srgb(1.0, 0.85, 0.55);
 
 pub enum EvaPhase {
+    /// Running through the ship to the lock: the way there in ship-local
+    /// points, and which is next.
+    ToLock { way: Vec<Vec2>, next: usize },
     Outbound,
     Grabbing(Timer),
     Returning,
@@ -85,6 +104,20 @@ pub struct EvaSalvaging {
     /// Local transform aboard ship, restored when they board.
     pub home_local: Vec3,
     pub base_color: Color,
+    /// The lock they went out by, ship-local: where they come back to. None
+    /// on a ship with no deck to walk (or in a test).
+    pub lock: Option<Vec2>,
+    /// The way they're on, worked out once a leg.
+    pub leg: Option<Leg>,
+}
+
+/// One flight, out or home. Its points are kept in the frame of what it ends
+/// at -- the wreck's, or the ship's -- so either can drift under it.
+pub struct Leg {
+    points: Vec<Vec2>,
+    next: usize,
+    /// Where the ship was when it was worked out.
+    ship_at: Vec2,
 }
 
 type BlockQuery<'w, 's> = Query<
@@ -119,7 +152,7 @@ pub fn order_salvage_detail(
     mut press: ResMut<crate::resources::InteractPress>,
     stations: Res<crate::world::home_base::SystemStations>,
     mut commands: Commands,
-    ship_query: Query<(Entity, &GlobalTransform), With<Ship>>,
+    ship_query: Query<(Entity, &GlobalTransform, Option<&NavGrid>), With<Ship>>,
     wreck_query: Query<(Entity, &GlobalTransform, &Wreck, &PointOfInterest)>,
     mut active_eva: Query<&mut EvaSalvaging>,
     mut crew_query: Query<
@@ -163,7 +196,7 @@ pub fn order_salvage_detail(
         return;
     }
 
-    let Ok((ship_entity, ship_gt)) = ship_query.single() else { return };
+    let Ok((ship_entity, ship_gt, nav)) = ship_query.single() else { return };
     let ship_pos = ship_gt.translation().truncate();
 
     // Nearest wreck in dispatch range — distance measured to whichever
@@ -325,24 +358,6 @@ pub fn order_salvage_detail(
         }
     }
 
-    // Blocks sorted farthest-from-core first: crew_0 gets the outermost,
-    // crew_1 the next, and so on — everyone flies somewhere different.
-    let mut blocks: Vec<(Entity, f32)> = children_query
-        .get(wreck_entity)
-        .map(|children| {
-            children
-                .iter()
-                .filter_map(|c| {
-                    block_query
-                        .get(c)
-                        .ok()
-                        .map(|(gt, _)| (c, gt.translation().truncate().distance_squared(wreck_center)))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    blocks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
     // Nobody goes outside without a suit on.
     //
     // The fiction always said they had one -- eva_salvage's own comment says
@@ -350,13 +365,17 @@ pub fn order_salvage_detail(
     // before crossing -- but nothing backed it. Now the same rack that keeps
     // people alive through a breach is what a salvage detail draws from, so one
     // rule covers both instead of two contradictory ones.
-    let racked: u32 = airlocks
+    let mut locks: Vec<(IVec2, u32)> = airlocks
         .iter()
         .filter(|(module, _, parent)| {
             parent.parent() == ship_entity && module.is_active && module.health > 0.0
         })
-        .map(|(_, rack, _)| rack.suits)
-        .sum();
+        .map(|(module, rack, _)| (module.grid_position, rack.suits))
+        .collect();
+    let racked: u32 = locks.iter().map(|(_, suits)| suits).sum();
+    // The lock nearest the wreck first; when its suits are gone, the next.
+    let wreck_local = ship_gt.affine().inverse().transform_point3(wreck_center.extend(0.0)).truncate();
+    locks.sort_by(|a, b| grid_to_local(a.0).distance(wreck_local).total_cmp(&grid_to_local(b.0).distance(wreck_local)));
     let mut free_suits = racked.saturating_sub(already_suited.iter().count() as u32);
     if free_suits == 0 {
         // The press was claimed above. Claiming it a second time here always
@@ -405,9 +424,14 @@ pub fn order_salvage_detail(
         }
 
         let home_local = transform.translation;
+        let lock = locks.iter_mut().find(|(_, suits)| *suits > 0).map(|(cell, suits)| {
+            *suits -= 1;
+            *cell
+        });
+        let (lock, way) = way_to_lock(nav, home_local.truncate(), lock);
         let world = gt.translation();
-        transform.translation = Vec3::new(world.x, world.y, world.z + 1.0);
-        transform.rotation = Quat::IDENTITY;
+        transform.translation = world;
+        transform.rotation = gt.rotation();
         crew.state = CrewState::Salvaging;
         crew.oxygen = 100.0;
         commands.entity(entity).try_insert(Suited);
@@ -415,23 +439,21 @@ pub fn order_salvage_detail(
         let base_color = sprite.color;
         sprite.color = EVA_TINT;
 
-        let grab_target = blocks
-            .get(dispatched)
-            .map(|(e, _)| *e)
-            .unwrap_or(wreck_entity);
-
         commands
             .entity(entity)
             .try_remove::<ChildOf>()
             .try_remove::<CrewRoomLocation>()
             .try_insert(EvaSalvaging {
                 wreck: wreck_entity,
-                grab_target,
-                phase: EvaPhase::Outbound,
+                // Picked at the lock, on the way out.
+                grab_target: wreck_entity,
+                phase: EvaPhase::ToLock { way, next: 0 },
                 carrying: None,
                 recalled: false,
                 home_local,
                 base_color,
+                lock,
+                leg: None,
             });
         dispatched += 1;
     }
@@ -468,9 +490,25 @@ pub fn order_salvage_detail(
     }
 }
 
-/// Flies each EVA crew member through their trip loop: swing around the
-/// hulk to their claimed block → pry it loose (block pops off as debris)
-/// → haul it home around the hull → deposit → claim the next block.
+/// The way through the ship from `from` to the airlock at `lock`, ship-local,
+/// and where that lock is stood in. A deck cut in two (or no deck at all) is
+/// a straight line: the detail still goes.
+fn way_to_lock(nav: Option<&NavGrid>, from: Vec2, lock: Option<IVec2>) -> (Option<Vec2>, Vec<Vec2>) {
+    let Some(lock) = lock else { return (None, Vec::new()) };
+    let Some((nav, to)) = nav.and_then(|n| Some((n, n.nearest_passable(lock)?))) else {
+        return (Some(grid_to_local(lock)), vec![grid_to_local(lock)]);
+    };
+    let way = nav
+        .nearest_passable(local_to_grid(from))
+        .and_then(|from| find_suited_path(nav, from, to))
+        .map(|cells| cells.into_iter().map(grid_to_local).collect())
+        .unwrap_or_else(|| vec![grid_to_local(to)]);
+    (Some(grid_to_local(to)), way)
+}
+
+/// Flies each EVA crew member through their trip loop: run to the lock →
+/// round the hulls to their claimed block → pry it loose (block pops off as
+/// debris) → haul it back to the lock → deposit → claim the next block.
 pub fn run_salvage_detail(
     fx: Res<crate::vfx::effect_textures::EffectTextures>,
     time: Res<Time>,
@@ -484,13 +522,22 @@ pub fn run_salvage_detail(
     mut statistics: ResMut<Statistics>,
     mut notifications: MessageWriter<ShowNotification>,
 ) {
+    if eva_query.is_empty() {
+        return;
+    }
     let Ok((ship_entity, ship_gt)) = ship_query.single() else { return };
     let ship_pos = ship_gt.translation().truncate();
     let dt = time.delta_secs();
     let mut rng = rand::thread_rng();
 
-    // Blocks already claimed by someone this frame — nobody double-books.
-    let reserved: HashSet<Entity> = eva_query.iter().map(|(.., eva, _)| eva.grab_target).collect();
+    // Blocks already claimed by someone — nobody double-books.
+    let mut reserved: HashSet<Entity> = eva_query.iter().map(|(.., eva, _)| eva.grab_target).collect();
+    // Where each wreck being worked is, looked up once a frame however many
+    // hands are on it; its blocks and the ship's, only when a way is wanted.
+    let mut bounds_of: HashMap<Entity, Option<(Vec2, f32)>> = HashMap::new();
+    let mut hulks: HashMap<Entity, Hull> = HashMap::new();
+    let mut own: Option<Hull> = None;
+    let mut routes_left = ROUTES_A_FRAME;
 
     let generic_loot = [
         ItemType::ScrapMetal,
@@ -511,13 +558,15 @@ pub fn run_salvage_detail(
         if crew.health <= 0.0 {
             continue; // death event handling despawns them
         }
-        let pos = transform.translation.truncate();
+        let mut pos = transform.translation.truncate();
 
-        // Wreck geometry for avoidance steering (None once it's gone)
-        let bounds = wreck_query
-            .get(eva.wreck)
-            .ok()
-            .map(|(gt, ..)| wreck_bounds(gt, eva.wreck, &children_query, &block_query));
+        // Where the wreck is and how far it reaches (None once it's gone)
+        let bounds = *bounds_of.entry(eva.wreck).or_insert_with(|| {
+            wreck_query
+                .get(eva.wreck)
+                .ok()
+                .map(|(gt, ..)| wreck_bounds(gt, eva.wreck, &children_query, &block_query))
+        });
 
         // Ship drifted too far from the worksite — break off.
         if !eva.recalled {
@@ -537,46 +586,60 @@ pub fn run_salvage_detail(
         }
 
         match &mut eva.phase {
+            EvaPhase::ToLock { way, next } => {
+                // Carried by the ship: the running is done in its own frame.
+                let inverse = ship_gt.affine().inverse();
+                let mut local = inverse.transform_point3(transform.translation).truncate();
+                let (there, heading) = go_along(&mut local, way, next, RUN_SPEED * dt);
+                let turn = ship_gt.rotation();
+                transform.translation = ship_gt.transform_point(local.extend(CREW_Z));
+                if let Some(h) = heading {
+                    transform.rotation = turn * facing(h);
+                }
+                if eva.recalled || bounds.is_none() {
+                    // Not out yet: they stop where they are.
+                    board_crew(&mut commands, ship_entity, entity, eva, Some(local), &mut transform, &mut crew, &mut sprite);
+                } else if there {
+                    // Out of the lock, over the hull.
+                    transform.translation.z = ship_gt.translation().z + EVA_Z;
+                    eva.phase = EvaPhase::Outbound;
+                    eva.leg = None;
+                }
+            }
             EvaPhase::Outbound => {
-                let Some((center, radius)) = bounds else {
+                if bounds.is_none() || eva.recalled {
                     eva.phase = EvaPhase::Returning;
-                    continue;
-                };
-                if eva.recalled {
-                    eva.phase = EvaPhase::Returning;
+                    eva.leg = None;
                     continue;
                 }
-                // Claimed block gone (burned, popped, dismantled by a
-                // faster colleague)? Claim a fresh one.
-                let block_pos = match block_query.get(eva.grab_target) {
-                    Ok((gt, _)) => Some(gt.translation().truncate()),
-                    Err(_) if eva.grab_target == eva.wreck => Some(center),
-                    Err(_) => None,
-                };
-                let Some(block_pos) = block_pos else {
-                    match pick_block(eva.wreck, center, &children_query, &block_query, &reserved) {
-                        Some(next) => eva.grab_target = next,
-                        None => eva.grab_target = eva.wreck,
+                let Ok((wreck_gt, ..)) = wreck_query.get(eva.wreck) else { continue };
+                let wreck_gt = *wreck_gt;
+                // Nothing claimed yet, or it's gone (burned, popped,
+                // dismantled by a faster colleague): claim a fresh one.
+                let claimed = eva.grab_target != eva.wreck && block_query.contains(eva.grab_target);
+                if !claimed || eva.leg.is_none() {
+                    if routes_left == 0 {
+                        continue; // next frame
                     }
-                    continue;
-                };
-
-                // Aim for a standoff point on the block's outward side and
-                // swing around the hull to get there; the last short hop
-                // goes straight in. The avoidance radius is capped just
-                // inside the standoff so the orbit always converges onto
-                // it, even for blocks buried deeper than the hulk's rim.
-                let outward = (block_pos - center).normalize_or_zero();
-                let standoff = block_pos + outward * APPROACH_DIST;
-                let avoid_radius = radius.min(standoff.distance(center) - 15.0).max(30.0);
-                let final_approach = pos.distance(block_pos) < APPROACH_DIST + 40.0;
-                if final_approach {
-                    fly_towards(&mut transform, block_pos, None, dt);
-                } else {
-                    fly_towards(&mut transform, standoff, Some((center, avoid_radius)), dt);
+                    routes_left -= 1;
+                    let hulk = hulks.entry(eva.wreck).or_insert_with(|| Hull::look(&wreck_gt, eva.wreck, &children_query, &block_query));
+                    if !claimed {
+                        // The root itself only for block-less world wrecks,
+                        // which still carry abstract cargo.
+                        eva.grab_target = hulk.nearest_open(pos, &reserved).unwrap_or(eva.wreck);
+                        reserved.insert(eva.grab_target);
+                    }
+                    let to = hulk.at(eva.grab_target).unwrap_or(wreck_gt.translation().truncate());
+                    let own = own.get_or_insert_with(|| Hull::look(ship_gt, ship_entity, &children_query, &block_query));
+                    let inverse = wreck_gt.affine().inverse();
+                    let points = plan_route(pos, to, &own.cells, &hulk.cells);
+                    eva.leg = Some(Leg::new(points, &inverse, ship_pos));
                 }
-                if transform.translation.truncate().distance(block_pos) < ARRIVE_WRECK {
+                let Some(leg) = eva.leg.as_mut() else { continue };
+                let there = leg.fly(&mut pos, &mut transform, &wreck_gt, dt);
+                if there {
                     eva.phase = EvaPhase::Grabbing(Timer::from_seconds(GRAB_SECONDS, TimerMode::Once));
+                    eva.leg = None;
                 }
             }
             EvaPhase::Grabbing(timer) => {
@@ -657,18 +720,37 @@ pub fn run_salvage_detail(
                     }
                 }
                 eva.phase = EvaPhase::Returning;
+                eva.leg = None;
             }
             EvaPhase::Returning => {
-                let dist = fly_towards(&mut transform, ship_pos, bounds, dt);
-                if dist > TELEPORT_RANGE {
+                if pos.distance(ship_pos) > TELEPORT_RANGE {
                     // Stranded — emergency board, keep the haul (they made it).
                     deposit(eva, &mut inventory, &mut notifications);
-                    board_crew(&mut commands, ship_entity, entity, eva, &mut transform, &mut crew, &mut sprite);
+                    board_crew(&mut commands, ship_entity, entity, eva, None, &mut transform, &mut crew, &mut sprite);
                     continue;
                 }
-                if dist >= ARRIVE_SHIP {
+                // The ship has moved off since: work it out again.
+                if eva.leg.as_ref().is_some_and(|l| l.ship_at.distance(ship_pos) > REPLAN_DRIFT) {
+                    eva.leg = None;
+                }
+                if eva.leg.is_none() {
+                    if routes_left == 0 {
+                        continue;
+                    }
+                    routes_left -= 1;
+                    let to = eva.lock.map_or(ship_pos, |l| ship_gt.transform_point(l.extend(0.0)).truncate());
+                    let own = own.get_or_insert_with(|| Hull::look(ship_gt, ship_entity, &children_query, &block_query));
+                    let hulk = wreck_query.get(eva.wreck).ok().map(|(gt, ..)| {
+                        &*hulks.entry(eva.wreck).or_insert_with(|| Hull::look(gt, eva.wreck, &children_query, &block_query))
+                    });
+                    let points = plan_route(pos, to, &own.cells, hulk.map_or(&[], |h| &h.cells));
+                    eva.leg = Some(Leg::new(points, &ship_gt.affine().inverse(), ship_pos));
+                }
+                let Some(leg) = eva.leg.as_mut() else { continue };
+                if !leg.fly(&mut pos, &mut transform, ship_gt, dt) {
                     continue;
                 }
+                eva.leg = None;
 
                 deposit(eva, &mut inventory, &mut notifications);
                 sprite.color = EVA_TINT;
@@ -677,24 +759,24 @@ pub fn run_salvage_detail(
                 // still has cargo OR blocks to break down into scrap.
                 let center = bounds.map(|(c, _)| c).unwrap_or(ship_pos);
                 let radius = bounds.map_or(0.0, |(_, r)| r);
-                let next_block =
-                    pick_block(eva.wreck, center, &children_query, &block_query, &reserved);
+                let more_blocks = children_query
+                    .get(eva.wreck)
+                    .is_ok_and(|c| c.iter().any(|b| !reserved.contains(&b) && block_query.contains(b)));
                 let more_work = !eva.recalled
                     && wreck_query
-                        .get_mut(eva.wreck)
+                        .get(eva.wreck)
                         .map(|(_, wreck, ..)| {
-                            (wreck.loot_remaining > 0 || next_block.is_some())
-                                && worksite_distance(ship_pos, center, radius) < BREAK_RANGE
+                            (wreck.loot_remaining > 0 || more_blocks) && worksite_distance(ship_pos, center, radius) < BREAK_RANGE
                         })
                         .unwrap_or(false);
 
                 if more_work {
-                    // Root fallback only matters for block-less world
-                    // wrecks, which still carry abstract cargo.
-                    eva.grab_target = next_block.unwrap_or(eva.wreck);
+                    eva.grab_target = eva.wreck;
                     eva.phase = EvaPhase::Outbound;
                 } else {
-                    board_crew(&mut commands, ship_entity, entity, eva, &mut transform, &mut crew, &mut sprite);
+                    // In by the lock: they walk back to their posts from it.
+                    let lock = eva.lock;
+                    board_crew(&mut commands, ship_entity, entity, eva, lock, &mut transform, &mut crew, &mut sprite);
                 }
             }
         }
@@ -766,31 +848,99 @@ pub fn abort_eva_on_exit(
     let Ok(ship) = ship_query.single() else { return };
     for (entity, mut transform, mut crew, mut eva, mut sprite) in eva_query.iter_mut() {
         deposit(&mut eva, &mut inventory, &mut notifications);
-        board_crew(&mut commands, ship, entity, &eva, &mut transform, &mut crew, &mut sprite);
+        board_crew(&mut commands, ship, entity, &eva, None, &mut transform, &mut crew, &mut sprite);
     }
 }
 
-/// Next block worth prying off: farthest surviving block from the core
-/// that nobody else has claimed — the hulk peels outside-in.
-fn pick_block(
-    wreck: Entity,
-    center: Vec2,
-    children_query: &Query<&Children>,
-    block_query: &BlockQuery,
-    reserved: &HashSet<Entity>,
-) -> Option<Entity> {
-    let children = children_query.get(wreck).ok()?;
-    children
-        .iter()
-        .filter(|c| !reserved.contains(c))
-        .filter_map(|c| {
-            block_query
-                .get(c)
-                .ok()
-                .map(|(gt, _)| (c, gt.translation().truncate().distance_squared(center)))
-        })
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(entity, _)| entity)
+/// A ship's or a wreck's blocks, as they lie in the world this frame.
+struct Hull {
+    /// The middle of every cell its blocks fill.
+    cells: Vec<Vec2>,
+    /// Each block, and whether it has open space beside it.
+    blocks: Vec<(Entity, Vec2, bool)>,
+}
+
+impl Hull {
+    fn look(gt: &GlobalTransform, root: Entity, children_query: &Query<&Children>, block_query: &BlockQuery) -> Self {
+        let inverse = gt.affine().inverse();
+        let mut cells = Vec::new();
+        let mut filled: HashSet<IVec2> = HashSet::new();
+        let mut found = Vec::new();
+        for child in children_query.get(root).into_iter().flat_map(|c| c.iter()) {
+            let Ok((block, sprite)) = block_query.get(child) else { continue };
+            // A block several cells long fills them all.
+            let size = (sprite.custom_size.unwrap_or(Vec2::splat(GRID_SIZE)) / GRID_SIZE).round().max(Vec2::ONE);
+            let mut its = Vec::with_capacity((size.x * size.y) as usize);
+            for x in 0..size.x as i32 {
+                for y in 0..size.y as i32 {
+                    let off = (Vec2::new(x as f32, y as f32) - (size - 1.0) * 0.5) * GRID_SIZE;
+                    let at = block.transform_point(off.extend(0.0));
+                    let cell = local_to_grid(inverse.transform_point3(at).truncate());
+                    cells.push(at.truncate());
+                    filled.insert(cell);
+                    its.push(cell);
+                }
+            }
+            found.push((child, block.translation().truncate(), its));
+        }
+        let blocks = found
+            .into_iter()
+            .map(|(e, at, its)| {
+                let open = its.iter().any(|c| [IVec2::X, IVec2::Y, IVec2::NEG_X, IVec2::NEG_Y].iter().any(|d| !filled.contains(&(*c + *d))));
+                (e, at, open)
+            })
+            .collect();
+        Self { cells, blocks }
+    }
+
+    fn at(&self, block: Entity) -> Option<Vec2> {
+        self.blocks.iter().find(|(e, ..)| *e == block).map(|(_, at, _)| *at)
+    }
+
+    /// The block to take next from `pos`: the nearest that can be got at
+    /// from outside and nobody has claimed, with room to work beside whoever
+    /// is already at it. (It was the one farthest from the wreck's middle,
+    /// which half the time was on the far side.)
+    fn nearest_open(&self, pos: Vec2, claimed: &HashSet<Entity>) -> Option<Entity> {
+        let busy: Vec<Vec2> = self.blocks.iter().filter(|(e, ..)| claimed.contains(e)).map(|(_, at, _)| *at).collect();
+        let worth = |at: Vec2, open: bool| {
+            let crowded = busy.iter().any(|b| b.distance(at) < ELBOW);
+            at.distance(pos) + if crowded { ELBOW_WORTH } else { 0.0 } + if open { 0.0 } else { 1.0e6 }
+        };
+        self.blocks
+            .iter()
+            .filter(|(e, ..)| !claimed.contains(e))
+            .min_by(|a, b| worth(a.1, a.2).total_cmp(&worth(b.1, b.2)))
+            .map(|(e, ..)| *e)
+    }
+}
+
+impl Leg {
+    fn new(points: Vec<Vec2>, inverse: &bevy::math::Affine3A, ship_at: Vec2) -> Self {
+        let points = points.into_iter().map(|p| inverse.transform_point3(p.extend(0.0)).truncate()).collect();
+        Self { points, next: 0, ship_at }
+    }
+
+    /// Fly on along it, turning to face the way they're going. True at the end.
+    fn fly(&mut self, pos: &mut Vec2, transform: &mut Transform, frame: &GlobalTransform, dt: f32) -> bool {
+        let inverse = frame.affine().inverse();
+        let mut local = inverse.transform_point3(pos.extend(0.0)).truncate();
+        let (there, heading) = go_along(&mut local, &self.points, &mut self.next, EVA_SPEED * dt);
+        *pos = frame.transform_point(local.extend(0.0)).truncate();
+        transform.translation.x = pos.x;
+        transform.translation.y = pos.y;
+        if let Some(h) = heading {
+            // Eased round, not snapped: there's nothing to push off out there.
+            let want = frame.rotation() * facing(h);
+            transform.rotation = transform.rotation.slerp(want, (dt * 6.0).min(1.0));
+        }
+        there
+    }
+}
+
+/// Crew art faces up; turned to face `heading` (crew::walking does the same).
+fn facing(heading: Vec2) -> Quat {
+    Quat::from_rotation_z(heading.to_angle() - std::f32::consts::FRAC_PI_2)
 }
 
 /// Wreck center + bounding radius (with clearance margin) for steering.
@@ -820,47 +970,6 @@ fn worksite_distance(ship_pos: Vec2, wreck_center: Vec2, wreck_radius: f32) -> f
     (ship_pos.distance(wreck_center) - wreck_radius).max(0.0)
 }
 
-/// Moves toward `target` at EVA speed, returns remaining distance.
-/// Basic pathfinding: if the straight line ahead would cut through the
-/// hulk's bounding circle, slide along the tangent instead — crew visibly
-/// swing AROUND the wreck instead of clipping through its blocks.
-fn fly_towards(
-    transform: &mut Transform,
-    target: Vec2,
-    obstacle: Option<(Vec2, f32)>,
-    dt: f32,
-) -> f32 {
-    let pos = transform.translation.truncate();
-    let delta = target - pos;
-    let dist = delta.length();
-    if dist <= 1.0 {
-        return dist;
-    }
-    let mut dir = delta / dist;
-
-    if let Some((center, radius)) = obstacle {
-        let from_center = pos - center;
-        // Only dodge while we're outside the hull ourselves and the leg
-        // ahead actually clips the circle; the final approach (handled by
-        // the caller with obstacle = None) is allowed to go in.
-        if from_center.length() > radius * 0.6 {
-            let along = (center - pos).dot(dir);
-            if along > 0.0 && along < dist {
-                let closest = pos + dir * along;
-                if closest.distance(center) < radius {
-                    let side = if from_center.perp_dot(delta) >= 0.0 { 1.0 } else { -1.0 };
-                    dir = (from_center.perp() * side).normalize_or_zero();
-                }
-            }
-        }
-    }
-
-    let step = (EVA_SPEED * dt).min(dist);
-    transform.translation.x += dir.x * step;
-    transform.translation.y += dir.y * step;
-    dist
-}
-
 /// Banks whatever this crew member is carrying into the cargo hold.
 fn deposit(
     eva: &mut EvaSalvaging,
@@ -884,16 +993,19 @@ fn deposit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn board_crew(
     commands: &mut Commands,
     ship: Entity,
     entity: Entity,
     eva: &EvaSalvaging,
+    // Where aboard they turn up, ship-local; None is back where they were.
+    at: Option<Vec2>,
     transform: &mut Transform,
     crew: &mut CrewMember,
     sprite: &mut Sprite,
 ) {
-    transform.translation = eva.home_local;
+    transform.translation = at.map_or(eva.home_local, |p| p.extend(eva.home_local.z));
     transform.rotation = Quat::IDENTITY;
     sprite.color = eva.base_color;
     if crew.health > 0.0 {
@@ -1070,6 +1182,8 @@ mod pause_recall_tests {
                 recalled: false,
                 home_local: Vec3::ZERO,
                 base_color: Color::WHITE,
+                lock: None,
+                leg: None,
             },
         )).id();
         app.update();
@@ -1109,5 +1223,162 @@ mod pause_recall_tests {
         go(&mut app, GameState::Paused);
         go(&mut app, GameState::MainMenu);
         assert!(!out(&app, hand));
+    }
+}
+
+#[cfg(test)]
+mod trip_tests {
+    use super::*;
+    use crate::crew::navigation::NavCell;
+    use std::time::Duration;
+
+    const FRAME: f32 = 0.05;
+
+    /// A ship three cells by eleven with a corridor down it and a lock at its
+    /// upper end, and a square hulk well off to the right of it.
+    fn app(frame: f32) -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin));
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(frame)));
+        app.insert_resource(crate::vfx::effect_textures::EffectTextures::empty());
+        app.init_resource::<Inventory>().init_resource::<Statistics>().add_message::<ShowNotification>();
+        app.add_systems(Update, run_salvage_detail);
+
+        let mut nav = NavGrid::default();
+        for y in -5..=5 {
+            nav.cells.insert(IVec2::new(0, y), NavCell::Hallway);
+        }
+        let ship = app.world_mut().spawn((Ship, nav, Transform::default())).id();
+        for x in -1..=1 {
+            for y in -5..=5 {
+                block(&mut app, ship, IVec2::new(x, y));
+            }
+        }
+        let wreck = app
+            .world_mut()
+            .spawn((
+                Wreck { loot_remaining: 2, is_explored: false },
+                PointOfInterest { poi_type: PoiType::Wreck, discovered: true },
+                Transform::from_xyz(1_500.0, 0.0, 0.0),
+            ))
+            .id();
+        for x in -3..=3 {
+            for y in -3..=3 {
+                block(&mut app, wreck, IVec2::new(x, y));
+            }
+        }
+        (app, ship, wreck)
+    }
+
+    fn block(app: &mut App, on: Entity, cell: IVec2) {
+        app.world_mut().spawn((
+            HullSegment::default(),
+            Sprite { custom_size: Some(Vec2::splat(GRID_SIZE)), ..default() },
+            Transform::from_translation(grid_to_local(cell).extend(0.0)),
+            ChildOf(on),
+        ));
+    }
+
+    /// Someone sent out from the corridor's lower end, as the order sends them.
+    fn send(app: &mut App, ship: Entity, wreck: Entity) -> Entity {
+        let home = grid_to_local(IVec2::new(0, -5));
+        let (lock, way) = way_to_lock(app.world().get::<NavGrid>(ship), home, Some(IVec2::new(0, 5)));
+        assert_eq!(way.len(), 11, "not down the corridor: {way:?}");
+        app.world_mut()
+            .spawn((
+                CrewMember { name: "Ash".into(), health: 100.0, max_health: 100.0, oxygen: 100.0, morale: 100.0, state: CrewState::Salvaging },
+                Transform::from_translation(home.extend(CREW_Z)),
+                Sprite::default(),
+                EvaSalvaging {
+                    wreck,
+                    grab_target: wreck,
+                    phase: EvaPhase::ToLock { way, next: 0 },
+                    carrying: None,
+                    recalled: false,
+                    home_local: home.extend(CREW_Z),
+                    base_color: Color::WHITE,
+                    lock,
+                    leg: None,
+                },
+            ))
+            .id()
+    }
+
+    /// Fly it until `done`, handing back where they were each frame.
+    fn fly(app: &mut App, hand: Entity, frame: f32, done: impl Fn(&App) -> bool) -> Vec<Vec2> {
+        let mut track = Vec::new();
+        for _ in 0..(180.0 / frame) as usize {
+            app.update();
+            track.push(app.world().get::<Transform>(hand).unwrap().translation.truncate());
+            if done(app) {
+                return track;
+            }
+        }
+        panic!("still at it after three minutes, at {:?}", track.last());
+    }
+
+    fn carrying(app: &App, hand: Entity) -> bool {
+        app.world().get::<EvaSalvaging>(hand).is_some_and(|e| e.carrying.is_some())
+    }
+
+    /// Down the corridor, out of the lock, to the near side of the hulk, and
+    /// back to the lock: no farther than it is.
+    #[test]
+    fn a_trip_goes_out_and_back_the_short_way() {
+        let (mut app, ship, wreck) = app(FRAME);
+        let hand = send(&mut app, ship, wreck);
+        let out = fly(&mut app, hand, FRAME, |a| carrying(a, hand));
+        let lock = grid_to_local(IVec2::new(0, 5));
+        assert!(out.iter().any(|p| p.distance(lock) < 10.0), "never came by the lock");
+        let took = *out.last().unwrap();
+        assert!(took.x < 1_500.0 - 150.0, "went for {took}, not the near side");
+        // Inside the corridor until out.
+        let left = out.iter().position(|p| p.distance(lock) < 10.0).unwrap();
+        assert!(out[..left].iter().all(|p| p.x.abs() < 5.0), "through the walls");
+
+        let back = fly(&mut app, hand, FRAME, |a| !carrying(a, hand));
+        assert!(back.last().unwrap().distance(lock) < 15.0, "home to {}, not the lock", back.last().unwrap());
+        let flown: f32 = back.windows(2).map(|w| w[0].distance(w[1])).sum();
+        assert!(flown < took.distance(lock) * 1.1, "{flown:.0} flown for {:.0}", took.distance(lock));
+        assert_eq!(app.world().resource::<Inventory>().items.values().sum::<u32>(), 1);
+    }
+
+    /// With time at four times the speed on a slow machine, the same.
+    #[test]
+    fn fast_time_changes_nothing() {
+        let (mut app, ship, wreck) = app(0.4);
+        let hand = send(&mut app, ship, wreck);
+        fly(&mut app, hand, 0.4, |a| carrying(a, hand));
+        let back = fly(&mut app, hand, 0.4, |a| !carrying(a, hand));
+        assert!(back.last().unwrap().distance(grid_to_local(IVec2::new(0, 5))) < 1.0);
+    }
+
+    /// Four sent out take four different blocks.
+    #[test]
+    fn no_two_take_the_same_block() {
+        let (mut app, ship, wreck) = app(FRAME);
+        let hands: Vec<Entity> = (0..4).map(|_| send(&mut app, ship, wreck)).collect();
+        for _ in 0..200 {
+            app.update();
+        }
+        let taken: HashSet<Entity> = hands.iter().map(|h| app.world().get::<EvaSalvaging>(*h).unwrap().grab_target).collect();
+        assert_eq!(taken.len(), 4);
+        assert!(!taken.contains(&wreck));
+    }
+
+    /// Called back, they come in by the lock and are aboard there, a
+    /// corridor's walk from their post.
+    #[test]
+    fn recalled_they_board_at_the_lock() {
+        let (mut app, ship, wreck) = app(FRAME);
+        let hand = send(&mut app, ship, wreck);
+        for _ in 0..240 {
+            app.update();
+        }
+        app.world_mut().get_mut::<EvaSalvaging>(hand).unwrap().recalled = true;
+        fly(&mut app, hand, FRAME, |a| a.world().get::<EvaSalvaging>(hand).is_none());
+        assert_eq!(app.world().get::<ChildOf>(hand).unwrap().parent(), ship);
+        let at = app.world().get::<Transform>(hand).unwrap().translation;
+        assert!(at.truncate().distance(grid_to_local(IVec2::new(0, 5))) < 1.0 && (at.z - CREW_Z).abs() < 0.01, "{at}");
     }
 }

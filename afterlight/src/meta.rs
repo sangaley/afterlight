@@ -853,6 +853,7 @@ fn rebuild_entities_from_save(
             }
             sim.restore(world);
             faction_stations.live = None;
+            faction_stations.ahead = None;
             faction_stations.destroyed = save.destroyed_stations.clone();
             *border_war = save.border_war.clone().unwrap_or_default();
             *people = save.contacts.clone().unwrap_or_default();
@@ -1248,6 +1249,8 @@ mod save_scope_tests {
                 recalled: false,
                 home_local: Vec3::ZERO,
                 base_color: Color::WHITE,
+                lock: None,
+                leg: None,
             }));
             commands.spawn(hand("Rask", 100.0));
 

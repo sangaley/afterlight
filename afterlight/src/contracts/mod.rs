@@ -276,7 +276,8 @@ impl Plugin for ContractsPlugin {
             // Mission board UI — usable docked at Haven or just flying near
             // any station (Haven or an outpost), each with its own board
             .add_systems(Update, (
-                ui::toggle_mission_board,
+                // Not over the builder, which is a screen of its own.
+                ui::toggle_mission_board.run_if(in_state(crate::states::BuildState::Inactive)),
                 ui::mission_board_input,
                 ui::update_mission_board_display,
             ).chain().run_if(in_state(GameState::StationDocked).or_else(in_state(GameState::Exploring))))
